@@ -34,6 +34,8 @@ from netbox_facts.models.mac import MACAddress, MACAddressInterfaceRelation
 __all__ = (
     "CURRENT_STATE_READERS",
     "EntryCurrentState",
+    "mac_sighting_values",
+    "mac_sightings",
     "snapshot_entry",
 )
 
@@ -220,8 +222,8 @@ def _interface_mac_state(entry):
     return EntryCurrentState(values, mac, claimed and not _is_removal(entry))
 
 
-def _mac_seen_on_interface(mac, interface):
-    """True when a MAC-to-interface sighting is already recorded.
+def mac_sightings(mac):
+    """Return the interfaces a MAC has been seen on, in a stable order.
 
     Crossed through MACAddressInterfaceRelation rather than through
     MACAddress.interfaces: NetBox's own dcim.MACAddress claims the
@@ -229,7 +231,22 @@ def _mac_seen_on_interface(mac, interface):
     leaves the plugin's forward manager resolving to the wrong relation
     and answering empty. The through model is the only reliable way over.
     """
-    return MACAddressInterfaceRelation.objects.filter(mac_address=mac, interface=interface).exists()
+    relations = (
+        MACAddressInterfaceRelation.objects.filter(mac_address=mac)
+        .select_related("interface__device")
+        .order_by("interface__device__name", "interface___name")
+    )
+    return [relation.interface for relation in relations]
+
+
+def mac_sighting_values(mac, sightings, device):
+    """Snapshot a MAC and where it was seen, as read from a device.
+
+    Ports of that device go by their bare name, which is how the device
+    reports them; ports elsewhere carry their device's name.
+    """
+    ports = [port.name if port.device_id == device.pk else f"{port.device}:{port.name}" for port in sightings]
+    return {"mac": str(mac.mac_address), "interface": ", ".join(ports) or None}
 
 
 def _mac_address_state(entry):
@@ -240,9 +257,9 @@ def _mac_address_state(entry):
         return _absent(entry)
 
     name = detected.get("interface") or ""
-    interface = _device_interface(entry, name)
-    linked = (interface is not None and _mac_seen_on_interface(mac, interface)) if name else True
-    values = {"mac": str(mac.mac_address), "interface": interface.name if interface else None}
+    sightings = mac_sightings(mac)
+    linked = _device_interface(entry, name) in sightings if name else True
+    values = mac_sighting_values(mac, sightings, entry.device)
     return EntryCurrentState(values, mac, linked and not _is_removal(entry))
 
 
