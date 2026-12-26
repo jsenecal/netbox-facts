@@ -9,6 +9,7 @@ from dcim.models.modules import ModuleType
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 from extras.choices import JournalEntryKindChoices
 from extras.models.models import JournalEntry
@@ -28,8 +29,10 @@ from netbox_facts.constants import AUTO_D_TAG_SLUG
 from netbox_facts.helpers.current_state import snapshot_entry
 from netbox_facts.helpers.netbox import (
     claim_device_interface,
+    connected_prefix_length,
     create_module,
     get_discovery_tag,
+    get_or_create_host_ip,
     get_or_create_interface,
     get_or_create_ip,
     get_or_create_mac,
@@ -362,6 +365,21 @@ def set_entry_object(entry, obj):
         entry.object_id = obj.pk
 
 
+def validate_as_number(as_number):
+    """Return a reported AS number as an int, raising ValueError if it is not one.
+
+    Drivers fill the field with 0 when the device did not report it, and
+    get_or_create() saves without running the field's validators, so the
+    range is checked before a number is looked up or written.
+    """
+    from ipam.models import ASN
+
+    try:
+        return ASN._meta.get_field("asn").clean(as_number, None)
+    except DjangoValidationError as exc:
+        raise ValueError(f"Invalid AS number {as_number}") from exc
+
+
 def get_or_create_asn(as_number):
     """Get or create an ipam ASN, returning None when it cannot be created.
 
@@ -369,11 +387,11 @@ def get_or_create_asn(as_number):
     at least one RIR in NetBox. When the ASN does not already exist and no
     RIR is available, return None instead of letting the insert fail with an
     IntegrityError; callers decide whether a missing ASN is a warning or an
-    error.
+    error. Raises ValueError for a number that is not a valid AS.
     """
     from ipam.models import ASN, RIR
 
-    as_number = int(as_number)
+    as_number = validate_as_number(as_number)
     nb_asn = ASN.objects.filter(asn=as_number).first()
     if nb_asn is not None:
         return nb_asn
@@ -382,6 +400,110 @@ def get_or_create_asn(as_number):
         return None
     nb_asn, _ = ASN.objects.get_or_create(asn=as_number, defaults={"rir": rir})
     return nb_asn
+
+
+def get_or_create_remote_asn(as_number, warn):
+    """Get or create a BGP peer's ASN, or warn and return None.
+
+    The peer is worth recording without its ASN, so neither an invalid
+    number nor a missing RIR is an error here. ``warn`` takes the message.
+    """
+    try:
+        nb_asn = get_or_create_asn(as_number)
+    except ValueError as exc:
+        warn(str(exc))
+        return None
+    if nb_asn is None:
+        warn(NO_RIR_MESSAGE.format(as_number=as_number))
+    return nb_asn
+
+
+def find_bgp_router(device, as_number):
+    """Return the device's netbox-routing BGPRouter in an AS, or None.
+
+    None means one can be created. netbox-routing allows a device a single
+    unnamed router, so one in another AS blocks that: ValueError is raised,
+    since only the owner of that router can tell which AS is right.
+    """
+    from netbox_routing.models import BGPRouter
+
+    as_number = validate_as_number(as_number)
+    routers = BGPRouter.objects.filter(
+        assigned_object_type=ContentType.objects.get_for_model(device),
+        assigned_object_id=device.pk,
+    )
+    router = routers.filter(asn__asn=as_number).first()
+    if router is None:
+        unnamed = routers.filter(name__isnull=True).first()
+        if unnamed is not None:
+            raise ValueError(
+                f"{device} already has an unnamed BGPRouter ({unnamed}); correct, name or delete it "
+                f"before adding one in AS{as_number}"
+            )
+    return router
+
+
+@transaction.atomic
+def get_or_create_bgp_router(device, as_number):
+    """Get or create the device's BGPRouter in an AS, tagged if created.
+
+    Returns (BGPRouter, bool). Raises ValueError when the AS number is
+    invalid, no RIR exists to create its ASN under, or another router is
+    in the way.
+    """
+    from netbox_routing.models import BGPRouter
+
+    router = find_bgp_router(device, as_number)
+    if router is not None:
+        return router, False
+    asn_obj = get_or_create_asn(as_number)
+    if asn_obj is None:
+        raise ValueError(NO_RIR_MESSAGE.format(as_number=as_number))
+    router = BGPRouter.objects.create(assigned_object=device, asn=asn_obj)
+    router.tags.add(get_discovery_tag())
+    return router, True
+
+
+@transaction.atomic
+def get_or_create_bgp_scope(router, vrf):
+    """Get or create a router's BGPScope for a VRF, tagged if created.
+
+    Returns (BGPScope, bool).
+    """
+    from netbox_routing.models import BGPScope
+
+    scope, created = BGPScope.objects.get_or_create(router=router, vrf=vrf)
+    if created:
+        scope.tags.add(get_discovery_tag())
+    return scope, created
+
+
+def find_bgp_peer(scope, nb_ip):
+    """Return the BGPPeer for an address in a scope, or None.
+
+    netbox-routing before 1.0 also keys peers on their name, so one a user
+    named can sit beside the unnamed one a run created. Any of them
+    documents the session; the unnamed one is preferred.
+    """
+    from netbox_routing.models import BGPPeer
+
+    return BGPPeer.objects.filter(scope=scope, peer=nb_ip).order_by(F("name").asc(nulls_first=True), "pk").first()
+
+
+@transaction.atomic
+def get_or_create_bgp_peer(scope, nb_ip, remote_asn):
+    """Get or create the BGPPeer for an address in a scope, tagged if created.
+
+    Returns (BGPPeer, bool).
+    """
+    from netbox_routing.models import BGPPeer
+
+    peer = find_bgp_peer(scope, nb_ip)
+    if peer is not None:
+        return peer, False
+    peer = BGPPeer.objects.create(scope=scope, peer=nb_ip, remote_as=remote_asn)
+    peer.tags.add(get_discovery_tag())
+    return peer, True
 
 
 # --- Per-collector apply handlers ---
@@ -781,21 +903,14 @@ def _apply_bgp_entry(entry, now):
 
     nb_vrf = resolve_vrf_or_fail(vrf_name)
 
-    try:
-        ip_obj = ipaddress.ip_address(remote_address)
-        prefix_len = 32 if ip_obj.version == 4 else 128
-        ip_str = f"{remote_address}/{prefix_len}"
-    except ValueError as exc:
-        raise ValueError(f"Invalid IP: {remote_address}") from exc
-
-    nb_ip, created = get_or_create_ip(
-        ip_str,
+    nb_ip, created = get_or_create_host_ip(
+        remote_address,
         vrf=nb_vrf,
         description=f"BGP peer AS{as_number} discovered on {now}",
     )
 
-    if as_number is not None and get_or_create_asn(as_number) is None:
-        logger.warning("%s (BGP entry %s)", NO_RIR_MESSAGE.format(as_number=as_number), entry.pk)
+    if as_number is not None:
+        get_or_create_remote_asn(as_number, lambda message: logger.warning("%s (BGP entry %s)", message, entry.pk))
 
     set_entry_object(entry, nb_ip)
 
@@ -808,8 +923,9 @@ def _apply_ospf_entry(entry, now):
     if not address:
         return
 
-    ip_obj, created = get_or_create_ip(
-        f"{address}/32",
+    ip_obj, created = get_or_create_host_ip(
+        address,
+        prefix_length=connected_prefix_length(entry.device, dv.get("interface", ""), address),
         description=(
             f"OSPF neighbor (Router ID: {dv.get('router_id', '')}) discovered on {entry.device} ({now.date()})"
         ),
@@ -846,91 +962,46 @@ def _apply_l2_circuits_entry(entry, now):
     set_entry_object(entry, entry.device)
 
 
-def _get_local_bgp_router(entry, local_as):
-    """Get or create the netbox-routing BGPRouter for an entry's device.
-
-    Resolves the device's local ASN first; ASN creation requires an RIR,
-    so an empty RIR table fails with a clear ValueError instead of an
-    IntegrityError. A router created here is tagged as auto-discovered.
-    """
-    from netbox_routing.models import BGPRouter
-
-    asn_obj = get_or_create_asn(local_as)
-    if asn_obj is None:
-        raise ValueError(NO_RIR_MESSAGE.format(as_number=local_as))
-
-    device = entry.device
-    router, created = BGPRouter.objects.get_or_create(
-        assigned_object_type=ContentType.objects.get_for_model(device),
-        assigned_object_id=device.pk,
-        asn=asn_obj,
-    )
-    if created:
-        router.tags.add(get_discovery_tag())
-    return router
-
-
 def _apply_bgp_router_entry(entry):
     """Create a BGPRouter from a detect-only report entry."""
     local_as = entry.detected_values.get("local_as")
     if local_as is None:
         raise ValueError("BGPRouter entry has no local_as")
 
-    router = _get_local_bgp_router(entry, local_as)
+    router, _ = get_or_create_bgp_router(entry.device, local_as)
     set_entry_object(entry, router)
 
 
 def _apply_bgp_scope_entry(entry):
     """Create a BGPScope from a detect-only report entry."""
-    from netbox_routing.models import BGPScope
-
     dv = entry.detected_values
-    router = _get_local_bgp_router(entry, dv.get("local_as"))
+    router, _ = get_or_create_bgp_router(entry.device, dv.get("local_as"))
     nb_vrf = resolve_vrf_or_fail(dv.get("vrf"))
 
-    scope, created = BGPScope.objects.get_or_create(
-        router=router,
-        vrf=nb_vrf,
-    )
-    if created:
-        scope.tags.add(get_discovery_tag())
+    scope, _ = get_or_create_bgp_scope(router, nb_vrf)
     set_entry_object(entry, scope)
 
 
 def _apply_bgp_peer_routing_entry(entry):
     """Create a BGPPeer (netbox-routing) from a detect-only report entry."""
-    from netbox_routing.models import BGPPeer, BGPScope
-
     dv = entry.detected_values
     remote_address = dv.get("remote_address", "")
     as_number = dv.get("remote_as")
 
     # Build chain: Router -> Scope
-    router = _get_local_bgp_router(entry, dv.get("local_as"))
+    router, _ = get_or_create_bgp_router(entry.device, dv.get("local_as"))
     nb_vrf = resolve_vrf_or_fail(dv.get("vrf"))
 
-    scope, _ = BGPScope.objects.get_or_create(
-        router=router,
-        vrf=nb_vrf,
-    )
+    scope, _ = get_or_create_bgp_scope(router, nb_vrf)
 
     # IP + remote ASN
-    ip_obj = ipaddress.ip_address(remote_address)
-    prefix_len = 32 if ip_obj.version == 4 else 128
-    ip_str = f"{remote_address}/{prefix_len}"
-    nb_ip, _ = get_or_create_ip(ip_str, vrf=nb_vrf)
+    nb_ip, _ = get_or_create_host_ip(remote_address, vrf=nb_vrf)
 
     nb_remote_asn = None
     if as_number is not None:
-        nb_remote_asn = get_or_create_asn(as_number)
+        nb_remote_asn = get_or_create_remote_asn(as_number, logger.warning)
 
-    peer, created = BGPPeer.objects.get_or_create(
-        scope=scope,
-        peer=nb_ip,
-        defaults={"remote_as": nb_remote_asn},
-    )
-    if created:
-        peer.tags.add(get_discovery_tag())
+    peer, _ = get_or_create_bgp_peer(scope, nb_ip, nb_remote_asn)
     set_entry_object(entry, peer)
 
 
