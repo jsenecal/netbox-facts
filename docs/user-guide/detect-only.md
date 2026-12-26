@@ -31,7 +31,7 @@ When disabled (apply mode):
 | `new` | The fact was detected on the device and no matching object exists in NetBox yet. |
 | `changed` | A matching object exists in NetBox but its values differ from what the device reports. |
 | `confirmed` | The fact matches NetBox exactly. Entries are recorded for visibility; applying them is a no-op for most collectors. |
-| `stale` | The object exists in NetBox (and carries the **Automatically Discovered** tag) but was not seen during this run. Applying it removes or unassigns the object. With a [grace period](#stale-grace-period) configured, the entry is only recorded once the object has been missing for the whole period. |
+| `stale` | The object exists in NetBox (and carries the **Automatically Discovered** tag) but was not seen during this run. Applying it removes or unassigns the object; for ARP and NDP it only removes the link between the IP and the device's MACs. With a [grace period](#stale-grace-period) configured, the entry is only recorded once the object has been missing for the whole period. |
 
 ## Entry status
 

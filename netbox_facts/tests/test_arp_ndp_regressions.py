@@ -4,15 +4,19 @@ import re
 from unittest.mock import MagicMock, patch
 
 from dcim.models.device_components import Interface
+from django.contrib.contenttypes.models import ContentType
 from django.test import TestCase
+from extras.models.models import JournalEntry
 from ipam.models.ip import IPAddress, Prefix
 from ipam.models.vrfs import VRF
 from jnpr.junos.exception import ConnectError, RpcError
 from napalm.base.exceptions import CommandErrorException, ConnectionException
 
-from netbox_facts.choices import CollectionTypeChoices, EntryActionChoices
+from netbox_facts.choices import CollectionTypeChoices, EntryActionChoices, EntryStatusChoices
 from netbox_facts.constants import AUTO_D_TAG
-from netbox_facts.helpers.netbox import resolve_vrf
+from netbox_facts.helpers.applier import apply_entries
+from netbox_facts.helpers.collector import NapalmCollector
+from netbox_facts.helpers.netbox import resolve_napalm_interfaces_ip_addresses, resolve_vrf
 from netbox_facts.models.facts_report import FactsReport
 from netbox_facts.models.mac import MACAddress
 from netbox_facts.napalm.junos import EnhancedJunOSDriver
@@ -297,6 +301,256 @@ class VrfNameRoundTripTest(ArpNdpCollectorTestMixin, TestCase):
 
         stale_entry = report.entries.get(action=EntryActionChoices.ACTION_STALE)
         self.assertEqual(stale_entry.current_values["vrf"], "VRF_RD2")
+
+
+class ArpVrfScopingTest(ArpNdpCollectorTestMixin, TestCase):
+    """Neighbors are only filed in the routing table they were learned in."""
+
+    def setUp(self):
+        self.device = self._create_device("arp-scope-dev1")
+        Interface.objects.create(device=self.device, name="Ethernet1", type="1000base-t")
+
+    def _run_arp(self, instance_name=None):
+        """Collect one neighbor on Ethernet1, in the global table or a named L3VRF."""
+        plan = self._create_plan(collector_type=CollectionTypeChoices.TYPE_ARP)
+        collector = self._make_collector(plan)
+        collector._current_device = self.device
+        collector._log_warning = MagicMock()
+
+        driver = MagicMock()
+        driver.get_arp_table.return_value = [
+            {"interface": "Ethernet1", "mac": "AA:BB:CC:DD:EE:70", "ip": "10.7.0.50", "age": 1.0},
+        ]
+        driver.get_interfaces_ip.return_value = {"Ethernet1": {"ipv4": {"10.7.0.1": {"prefix_length": 24}}}}
+        instances = self._default_instance_for("Ethernet1")
+        if instance_name:
+            instances["default"].update(name=instance_name, type="L3VRF")
+        driver.get_network_instances.return_value = instances
+
+        collector.arp(driver)
+        return [call.args[0] for call in collector._log_warning.call_args_list]
+
+    def test_unknown_vrf_is_reported_and_skipped(self):
+        """An unresolvable device VRF is not the global table (issue #118)."""
+        Prefix.objects.create(prefix="10.7.0.0/24")
+
+        warnings = self._run_arp("CUSTOMER_X")
+
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("Could not find a VRF named `CUSTOMER_X`", warnings[0])
+        self.assertFalse(IPAddress.objects.exists())
+
+    def test_duplicate_vrf_name_is_reported_and_skipped(self):
+        """A VRF name NetBox holds twice cannot be resolved either (issue #118)."""
+        Prefix.objects.create(prefix="10.7.0.0/24")
+        VRF.objects.create(name="TWICE")
+        VRF.objects.create(name="TWICE")
+
+        warnings = self._run_arp("TWICE")
+
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("Duplicate VRF `TWICE`", warnings[0])
+        self.assertFalse(IPAddress.objects.exists())
+
+    def test_global_neighbor_needs_a_global_prefix(self):
+        """A prefix modeled only inside a VRF does not cover the global table (issue #117)."""
+        Prefix.objects.create(prefix="10.7.0.0/24", vrf=VRF.objects.create(name="CUSTOMER_Y"))
+
+        warnings = self._run_arp()
+
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("Could not find a NetBox prefix for `10.7.0.50`", warnings[0])
+        self.assertFalse(IPAddress.objects.exists())
+
+    def test_resolver_scopes_lookups_and_keeps_the_unresolved_marker(self):
+        """An unresolved VRF leaves netbox_vrf absent and matches nothing (issues #117, #118)."""
+        vrf = VRF.objects.create(name="CUSTOMER_Z")
+        in_global = Prefix.objects.create(prefix="10.7.0.0/24")
+        in_vrf = Prefix.objects.create(prefix="10.7.0.0/24", vrf=vrf)
+        interfaces = {name: {"ipv4": {"10.7.0.1": {"prefix_length": 24}}} for name in ("global", "vrf", "unknown")}
+
+        resolved = dict(
+            resolve_napalm_interfaces_ip_addresses(
+                interfaces,
+                {
+                    "global": {"name": "default", "netbox_vrf": None},
+                    "vrf": {"name": "CUSTOMER_Z", "netbox_vrf": vrf},
+                    "unknown": {"name": "NOT_IN_NETBOX"},
+                },
+            )
+        )
+
+        data = {name: addresses["10.7.0.1"] for name, addresses in resolved.items()}
+        self.assertEqual(list(data["global"]["netbox_prefixes"]), [in_global])
+        self.assertEqual(list(data["vrf"]["netbox_prefixes"]), [in_vrf])
+        self.assertEqual(list(data["unknown"]["netbox_prefixes"]), [])
+        self.assertIsNone(data["global"]["netbox_vrf"])
+        self.assertNotIn("netbox_vrf", data["unknown"])
+
+
+class ArpStaleSweepTest(ArpNdpCollectorTestMixin, TestCase):
+    """Which neighbor addresses an ARP run may call stale."""
+
+    MAC = "AA:BB:CC:DD:EE:80"
+
+    def setUp(self):
+        self.device = self._create_device("arp-sweep-dev1")
+        self.interface = Interface.objects.create(device=self.device, name="Ethernet1", type="1000base-t")
+        Prefix.objects.create(prefix="10.8.0.0/24")
+        self.mac = MACAddress.objects.create(mac_address=self.MAC)
+        self.mac.interfaces.add(self.interface)
+
+    def _known_ip(self, address, vrf=None):
+        """An address an earlier run learned behind the MAC."""
+        ip = IPAddress.objects.create(address=address, vrf=vrf)
+        ip.tags.add(AUTO_D_TAG)
+        self.mac.ip_addresses.add(ip)
+        return ip
+
+    def _run_arp(self, ip="10.8.0.50", skipped_row=None, instances=None, device=None, detect_only=True, grace=None):
+        """Collect one modeled neighbor, plus an optional (interface, ip) row; return the report."""
+        plan = self._create_plan(
+            collector_type=CollectionTypeChoices.TYPE_ARP,
+            name=f"Plan-sweep-{FactsReport.objects.count()}",
+            detect_only=detect_only,
+            stale_grace_days=grace,
+        )
+        collector = self._make_collector(plan)
+        collector._current_device = device or self.device
+        collector._report = FactsReport.objects.create(collection_plan=plan)
+
+        driver = MagicMock()
+        rows = [("Ethernet1", ip), *([skipped_row] if skipped_row else [])]
+        driver.get_arp_table.return_value = [
+            {"interface": interface, "mac": self.MAC, "ip": address, "age": 1.0} for interface, address in rows
+        ]
+        driver.get_interfaces_ip.return_value = {
+            "Ethernet1": {"ipv4": {"10.8.0.1": {"prefix_length": 24}}},
+            "Ethernet2": {"ipv4": {"10.8.1.1": {"prefix_length": 24}}},
+        }
+        driver.get_network_instances.return_value = instances or self._default_instance_for("Ethernet1")
+        collector.arp(driver)
+        return collector._report
+
+    def _stale(self, report):
+        return list(report.entries.filter(action=EntryActionChoices.ACTION_STALE).values_list("object_id", flat=True))
+
+    def test_only_addresses_missing_from_the_table_are_stale(self):
+        """A stored mask that differs from the subnet's does not hide a sighting (issue #62)."""
+        self._known_ip("10.8.0.50/25")
+        gone = self._known_ip("10.8.0.99/24")
+
+        self.assertEqual(self._stale(self._run_arp()), [gone.pk])
+
+    def test_rows_skipped_for_modeling_reasons_still_count_as_seen(self):
+        """An address in the table is not stale because NetBox lacks its context (issue #62)."""
+        Interface.objects.create(device=self.device, name="Ethernet2", type="1000base-t")
+        self._known_ip("10.8.1.50/24")
+
+        for reason, interface in (("no prefix", "Ethernet2"), ("no interface", "Ethernet404")):
+            with self.subTest(reason):
+                report = self._run_arp(skipped_row=(interface, "10.8.1.50"))
+                self.assertTrue(report.entries.exists())
+                self.assertEqual(self._stale(report), [])
+
+    def test_a_row_in_an_unresolved_vrf_speaks_for_every_routing_table(self):
+        """With the VRF unknown, the stored address may be the one that was seen (issue #62)."""
+        self._known_ip("10.8.0.50/24", vrf=VRF.objects.create(name="RENAMED_IN_NETBOX"))
+        gone = self._known_ip("10.8.0.99/24")
+        instances = self._default_instance_for("Ethernet1")
+        instances["default"].update(name="CUSTOMER_X", type="L3VRF")
+
+        self.assertEqual(self._stale(self._run_arp(instances=instances)), [gone.pk])
+
+    def test_the_last_device_to_see_an_address_decides(self):
+        """A MAC behind two devices does not make one answer for the other (issue #62)."""
+        other = self._create_device("arp-sweep-dev2")
+        self.mac.interfaces.add(Interface.objects.create(device=other, name="Ethernet1", type="1000base-t"))
+        shared = self._known_ip("10.8.0.99/24")
+
+        self._run_arp(ip="10.8.0.99", device=other)
+        self.assertEqual(self._stale(self._run_arp()), [])
+
+        self._run_arp(ip="10.8.0.99")
+        self.assertEqual(self._stale(self._run_arp()), [shared.pk])
+
+    def _assigned_stale_ip(self):
+        """A stale address that also answers for a MAC of an unrelated device, and is assigned."""
+        ip = self._known_ip("10.8.0.99/24")
+        ip.assigned_object = self.interface
+        ip.save()
+        unrelated = MACAddress.objects.create(mac_address="AA:BB:CC:DD:EE:81")
+        unrelated.ip_addresses.add(ip)
+        return ip, unrelated
+
+    def _assert_only_the_link_is_gone(self, ip, unrelated):
+        """The address survives as it was, minus this device's MAC, and says why."""
+        ip.refresh_from_db()
+        self.assertEqual(ip.assigned_object, self.interface)
+        self.assertEqual(list(ip.mac_addresses.all()), [unrelated])
+        journal = JournalEntry.objects.get(
+            assigned_object_type=ContentType.objects.get_for_model(ip), assigned_object_id=ip.pk
+        )
+        self.assertIn(self.MAC, journal.comments)
+        self.assertIn(str(self.device), journal.comments)
+
+    def test_an_applying_run_without_grace_leaves_the_link_for_review(self):
+        """One table without an idle host is no reason to unlink it unasked (issue #61)."""
+        ip, _ = self._assigned_stale_ip()
+
+        report = self._run_arp(detect_only=False)
+
+        entry = report.entries.get(action=EntryActionChoices.ACTION_STALE)
+        self.assertEqual(entry.status, EntryStatusChoices.STATUS_PENDING)
+        self.assertTrue(self.mac.ip_addresses.filter(pk=ip.pk).exists())
+
+    def test_an_applying_run_unlinks_an_address_past_its_grace(self):
+        """Once the grace period has run out, a direct run acts on the entry itself (issue #61)."""
+        ip, unrelated = self._assigned_stale_ip()
+
+        self.assertEqual(self._stale(self._run_arp(detect_only=False, grace=3)), [])
+        self.assertTrue(self.mac.ip_addresses.filter(pk=ip.pk).exists())
+
+        with patch.object(NapalmCollector, "_past_grace", side_effect=lambda device, model, absent: absent):
+            report = self._run_arp(detect_only=False, grace=3)
+
+        entry = report.entries.get(action=EntryActionChoices.ACTION_STALE)
+        self.assertEqual(entry.status, EntryStatusChoices.STATUS_APPLIED)
+        self._assert_only_the_link_is_gone(ip, unrelated)
+        self.assertEqual(self._stale(self._run_arp()), [])
+
+    def test_applying_a_stale_entry_unlinks_the_address(self):
+        """An applied stale entry has done what it says (issue #61)."""
+        ip, unrelated = self._assigned_stale_ip()
+        report = self._run_arp()
+        entry = report.entries.get(action=EntryActionChoices.ACTION_STALE)
+        self.assertTrue(self.mac.ip_addresses.filter(pk=ip.pk).exists())
+
+        self.assertEqual(apply_entries(report, [entry.pk]), (1, 0))
+
+        self._assert_only_the_link_is_gone(ip, unrelated)
+
+    def test_applying_a_stale_entry_refuses_an_address_no_longer_owned(self):
+        """Without the discovery tag the address is an operator's; the entry fails (issue #61)."""
+        ip = self._known_ip("10.8.0.99/24")
+        report = self._run_arp()
+        entry = report.entries.get(action=EntryActionChoices.ACTION_STALE)
+        ip.tags.clear()
+
+        self.assertEqual(apply_entries(report, [entry.pk]), (0, 1))
+
+        entry.refresh_from_db()
+        self.assertIn("not automatically discovered", entry.error_message)
+        self.assertTrue(self.mac.ip_addresses.filter(pk=ip.pk).exists())
+
+    def test_applying_a_stale_entry_for_a_deleted_address_succeeds(self):
+        """The absence the entry reports is already settled (issue #61)."""
+        ip = self._known_ip("10.8.0.99/24")
+        report = self._run_arp()
+        entry = report.entries.get(action=EntryActionChoices.ACTION_STALE)
+        ip.delete()
+
+        self.assertEqual(apply_entries(report, [entry.pk]), (1, 0))
 
 
 class ExecuteDispatchTest(ArpNdpCollectorTestMixin, TestCase):
