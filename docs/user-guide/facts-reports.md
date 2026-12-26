@@ -358,7 +358,8 @@ The rules that follow from that:
   leaves out what a device reports differently every run without changing
   what an apply would do -- link state, speed, MTU, neighbor age, raw
   command output -- so a flapping interface does not resurface a skipped
-  entry, but a new serial, a new LAG parent or a new address does.
+  entry, but a new serial, a new LAG parent or a new address does. The
+  description of a missing interface is left out for the same reason.
 - **Memory is per plan and per device.** Another plan's review decisions,
   and the same change on another device, are different decisions.
 - **Un-skipping forgets.** The entry leaves the `skipped` status, so it
