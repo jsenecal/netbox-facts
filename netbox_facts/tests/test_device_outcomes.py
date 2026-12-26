@@ -16,6 +16,7 @@ from django.test import TestCase
 from napalm.base.exceptions import ConnectAuthError, ConnectionException
 from rest_framework.request import Request
 from rest_framework.test import APIRequestFactory
+from rq.timeouts import JobTimeoutException
 
 from netbox_facts.api.serializers import (
     FactsReportDeviceOutcomeSerializer,
@@ -28,6 +29,7 @@ from netbox_facts.choices import (
     CollectionTypeChoices,
     DeviceOutcomeChoices,
     EntryActionChoices,
+    EntryStatusChoices,
     ReportStatusChoices,
 )
 from netbox_facts.filtersets import FactsReportDeviceOutcomeFilterSet
@@ -328,6 +330,101 @@ class ReportStatusOnDeviceFailureTest(DeviceOutcomeRunMixin, TestCase):
 
         self.assertEqual(report.status, ReportStatusChoices.STATUS_PENDING)
         self.assertEqual(report.error_message, "")
+        self.assertEqual(report.device_outcomes.count(), 0)
+
+
+class DirectApplyReportStatusTest(DeviceOutcomeRunMixin, TestCase):
+    """#107: a direct-apply report is only Applied when nothing is left to review."""
+
+    def _run_direct(self, name, *entry_statuses):
+        plan = self._create_plan(collector_type=CollectionTypeChoices.TYPE_ARP, name=name, detect_only=False)
+        device = self._create_device(f"{name}-dev", platform=self.junos_platform)
+
+        def collect(collector, driver):
+            _collect_two_entries(collector, driver)
+            entries = list(collector._report.entries.order_by("pk"))
+            for entry, status in zip(entries, entry_statuses, strict=True):
+                if status == EntryStatusChoices.STATUS_APPLIED:
+                    collector._mark_entry_applied(entry)
+
+        report = self._run(plan, [device], collect=collect if entry_statuses else None)
+        report.refresh_from_db()
+        return report
+
+    def test_status_follows_the_entries(self):
+        applied, pending = EntryStatusChoices.STATUS_APPLIED, EntryStatusChoices.STATUS_PENDING
+        cases = (
+            ("direct-mixed", (applied, pending), ReportStatusChoices.STATUS_PARTIAL),
+            ("direct-pending", (pending, pending), ReportStatusChoices.STATUS_PENDING),
+            ("direct-applied", (applied, applied), ReportStatusChoices.STATUS_APPLIED),
+            # Nothing found is nothing to review, not a report awaiting one.
+            ("direct-empty", (), ReportStatusChoices.STATUS_APPLIED),
+        )
+        for name, entry_statuses, expected in cases:
+            with self.subTest(name):
+                report = self._run_direct(name, *entry_statuses)
+                self.assertEqual(report.status, expected)
+                self.assertIsNotNone(report.completed_at)
+
+
+class DeviceFailureIsolationTest(DeviceOutcomeRunMixin, TestCase):
+    """#109: an unexpected error on one device costs the run that device only."""
+
+    def _run_failing_first(self, plan, error):
+        """Run over two devices, the first of which raises mid-collection."""
+        broken = self._create_device(f"{plan.name}-broken", platform=self.junos_platform)
+        healthy = self._create_device(f"{plan.name}-healthy", platform=self.junos_platform)
+
+        def collect(collector, driver):
+            _collect_two_entries(collector, driver)
+            if collector._current_device == broken:
+                raise error
+
+        return self._run(plan, [broken, healthy], collect=collect)
+
+    def test_an_unexpected_error_does_not_stop_the_run(self):
+        plan = self._arp_plan("iso-error")
+
+        with self.assertLogs("netbox_facts", level="ERROR") as logs:
+            report = self._run_failing_first(plan, KeyError("mac_address"))
+        report.refresh_from_db()
+
+        outcomes = self._outcomes(report)
+        broken = outcomes["iso-error-broken"]
+        self.assertEqual(broken.outcome, DeviceOutcomeChoices.OUTCOME_ERROR)
+        self.assertEqual(broken.message, "KeyError: 'mac_address'")
+        self.assertEqual(broken.entry_count, 2)
+        self.assertIsNotNone(broken.duration)
+        self.assertEqual(outcomes["iso-error-healthy"].outcome, DeviceOutcomeChoices.OUTCOME_OK)
+        self.assertEqual(report.status, ReportStatusChoices.STATUS_PENDING)
+        # A defect in the collector has to stay traceable to its line.
+        self.assertTrue(any("Traceback" in line and "mac_address" in line for line in logs.output))
+
+    def test_an_error_before_dialing_is_isolated_without_a_duration(self):
+        plan = self._arp_plan("iso-predial")
+        broken = self._create_device("iso-predial-dev", platform=self.junos_platform)
+
+        def explode(*args, **kwargs):
+            raise RuntimeError("lookup broke")
+
+        report = self._run(plan, [broken], get_ips=explode)
+        report.refresh_from_db()
+
+        outcome = report.device_outcomes.get()
+        self.assertEqual(outcome.outcome, DeviceOutcomeChoices.OUTCOME_ERROR)
+        self.assertIsNone(outcome.duration)
+        self.assertEqual(report.status, ReportStatusChoices.STATUS_FAILED)
+        self.assertIn("1 unexpected error", report.error_message)
+
+    def test_the_job_timeout_still_ends_the_run(self):
+        """The timeout is raised once; swallowing it would leave the run unbounded."""
+        plan = self._arp_plan("iso-timeout")
+
+        with self.assertRaises(JobTimeoutException):
+            self._run_failing_first(plan, JobTimeoutException("job exceeded its timeout"))
+
+        report = FactsReport.objects.get(collection_plan=plan)
+        self.assertEqual(report.status, ReportStatusChoices.STATUS_FAILED)
         self.assertEqual(report.device_outcomes.count(), 0)
 
 

@@ -16,7 +16,6 @@ from dcim.models import Device
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.fields import GenericRelation
-from django.contrib.contenttypes.models import ContentType
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
 from django.db import models
@@ -501,11 +500,10 @@ class CollectionPlan(NetBoxModel, EventRulesMixin, JobsMixin):
     def check_stalled(self):
         """Update the status of the collector if stalled.
 
-        A WORKING plan without a last_run is in its first-ever run:
-        get_current_job() cannot identify the running job without a
-        last_run reference, so this opportunistic check must not touch
-        it. Genuinely stuck first runs are recovered by the
-        recover_stale_jobs management command.
+        A WORKING plan without a last_run is in its first-ever run, which
+        this opportunistic check leaves alone: it happens on every load
+        and must not be what interrupts it. Genuinely stuck first runs are
+        recovered by the recover_stale_jobs management command.
         """
         if self.pk and self.last_run and self.current_job is None and self.status == CollectorStatusChoices.WORKING:
             job = self.get_current_job()
@@ -514,20 +512,25 @@ class CollectionPlan(NetBoxModel, EventRulesMixin, JobsMixin):
                 CollectionPlan.objects.filter(pk=self.pk).update(status=self.status)
 
     def get_current_job(self):
-        """Return the current job for the collectionplan."""
-        if self.pk and self.last_run:
-            object_type = ContentType.objects.get_for_model(  # type: ignore
-                self, for_concrete_model=False
-            )
-            try:
-                self.current_job = (
-                    Job.objects.filter(object_id=self.pk, object_type=object_type)
-                    .filter(started__gte=self.last_run)
-                    .exclude(status__in=JobStatusChoices.TERMINAL_STATE_CHOICES)
-                    .last()
-                )
-            except Job.DoesNotExist:  # pylint: disable=no-member
-                pass
+        """Return the job responsible for the plan's current status, or None.
+
+        A queued plan is waiting on a job that may not have started yet.
+        Any other plan can only be held by a job that is running: the next
+        occurrence of its schedule is already waiting while it works, and
+        counting that one would hide a run that died.
+
+        A job still marked running from before the last completed run is a
+        leftover of a killed worker, not the current one.
+        """
+        if self.pk:
+            if self.status == CollectorStatusChoices.QUEUED:
+                states = JobStatusChoices.ENQUEUED_STATE_CHOICES
+            else:
+                states = (JobStatusChoices.STATUS_RUNNING,)
+            jobs = self.jobs.filter(status__in=states)
+            if self.last_run:
+                jobs = jobs.exclude(started__lt=self.last_run)
+            self.current_job = jobs.order_by("-created").first()
         return self.current_job
 
     def get_absolute_url(self):

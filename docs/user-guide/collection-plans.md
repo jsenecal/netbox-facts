@@ -177,7 +177,8 @@ entries can be applied selectively from the UI or REST API.
 
 `detect_only=False` writes directly. A `FactsReport` is still created so
 every applied object has a record; in this mode entries are marked
-`applied` immediately. The final report status becomes `Applied`.
+`applied` immediately. The final report status becomes `Applied`, unless
+some entries could not be applied and were left pending for review.
 
 See [Detect-Only Workflow](detect-only.md) for the full apply flow.
 

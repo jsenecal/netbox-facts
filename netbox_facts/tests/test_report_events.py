@@ -15,6 +15,7 @@ from netbox.context import events_queue
 from netbox.context_managers import event_tracking
 from netbox.events import EVENT_TYPE_KIND_SUCCESS, get_event_type
 from netbox.models.features import get_model_features
+from rq.timeouts import JobTimeoutException
 
 from netbox_facts.choices import (
     CollectionTypeChoices,
@@ -41,7 +42,7 @@ def _collect_two_entries(self, driver):  # pylint: disable=unused-argument
 
 def _collect_and_fail(self, driver):  # pylint: disable=unused-argument
     """Stand in for a collector body that dies mid-run."""
-    raise RuntimeError("collector exploded")
+    raise JobTimeoutException("collector exploded")
 
 
 class ReportReadyEventTypeTest(TestCase):
@@ -155,7 +156,7 @@ class ReportCompletionEventTest(CollectorTestMixin, TestCase):
 
     def test_failed_run_queues_no_report_ready_event(self):
         """A run that dies before finalization queues no report-ready event."""
-        queued = self._run(_collect_and_fail, raises=RuntimeError)
+        queued = self._run(_collect_and_fail, raises=JobTimeoutException)
 
         self.assertEqual([event for event in queued if event["event_type"] == REPORT_READY], [])
         self.assertEqual(FactsReport.objects.get().status, ReportStatusChoices.STATUS_FAILED)
