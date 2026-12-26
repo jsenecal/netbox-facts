@@ -140,8 +140,13 @@ first if you mix interactive and bulk plans.
 
 `NapalmCollector.execute()` updates report status:
 
-- `Applied` (apply mode) or `Pending` (detect-only) on clean finish.
-- `Failed` and `error_message` on uncaught exception.
+- On a clean finish, the status its entries add up to: `Pending` for a
+  detect-only run, `Applied` for an apply-mode run that left nothing
+  pending, `Partial` for one that did.
+- `Failed` and `error_message` when no device could be collected, or when
+  the run itself is cut short (the job timeout, a lost database). An error
+  on one device is recorded as that device's outcome and does not stop the
+  run.
 
 ## Stalled detection
 
@@ -149,6 +154,19 @@ If a plan is `working` but no live `Job` exists (e.g. a worker crashed),
 `CollectionPlan.check_stalled()` (called from `__init__`) flips its
 status to `stalled`. This is a hint to operators: stalled plans can be
 re-run safely.
+
+That check leaves a plan's very first run alone, and never looks at
+`queued` plans. The `recover_stale_jobs` management command covers both:
+
+```bash
+python manage.py recover_stale_jobs
+```
+
+It marks a `working` or `queued` plan `stalled` when no job is behind it, or
+when the job it was waiting on is gone from the queue or has ended there.
+A plan whose job is still waiting to start, or is running for the first
+time, is left as it is. The command reads the job queue, so Redis has to be
+reachable.
 
 ## Job timeouts
 

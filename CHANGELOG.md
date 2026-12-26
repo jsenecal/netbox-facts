@@ -62,6 +62,20 @@ Releases prior to 1.0.x use the legacy `## VERSION (DATE)` heading style.
   `view_collector_results` permissions checked by the Run button, run view,
   and Results tab are now declared on `CollectionPlan.Meta.permissions`, so
   these actions can be granted to non-superusers through Django groups. (#131)
+- An unexpected error on one device no longer stops the whole collection run.
+  The device is recorded with the new `error` outcome, the traceback is logged,
+  and the remaining devices are still collected. (#109)
+- A direct-apply run that leaves entries pending now finishes `Partial` or
+  `Pending` instead of `Applied`, so those entries appear in the review
+  backlog. (#107)
+- `recover_stale_jobs` no longer marks plans as stalled while their job is
+  waiting to start or their first run is in progress. It now also checks the
+  job queue, so Redis must be reachable. (#111)
+- Restore the bulk buttons and the select-all control on the report entry tabs
+  under NetBox 4.7.4 and later. (#204)
+- In direct-apply mode, interface addresses and chassis modules are now written
+  together with their report entry in one transaction, and a failed module
+  replacement no longer loses the old module. (#113)
 - The disabled Run button's tooltip now shows the actual reason a
   `CollectionPlan` cannot be run ("Plan is disabled" or "A run is already
   queued or in progress") instead of an empty tooltip; `ready` now derives

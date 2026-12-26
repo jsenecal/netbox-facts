@@ -94,7 +94,7 @@ def apply_entries(report, entry_pks):
                 failed += 1
                 logger.warning("Failed to apply entry %s: %s", entry.pk, exc)
 
-        _update_report_status(report)
+        update_report_status(report)
     return applied, failed
 
 
@@ -201,7 +201,7 @@ def skip_entries(report, entry_pks):
         EntryStatusChoices.STATUS_PENDING,
         EntryStatusChoices.STATUS_SKIPPED,
     )
-    _update_report_status(report)
+    update_report_status(report)
     return count
 
 
@@ -291,7 +291,7 @@ def rediff_entries(report, entry_pks):
         entry.save(update_fields=update_fields)
 
     if resolved:
-        _update_report_status(report)
+        update_report_status(report)
     return resolved, refreshed, unsupported
 
 
@@ -310,7 +310,7 @@ def unskip_entries(report, entry_pks):
         EntryStatusChoices.STATUS_SKIPPED,
         EntryStatusChoices.STATUS_PENDING,
     )
-    _update_report_status(report)
+    update_report_status(report)
     return count
 
 
@@ -326,8 +326,13 @@ def _review_status(statuses):
     return untouched if statuses <= {EntryStatusChoices.STATUS_PENDING} else half_decided
 
 
-def _update_report_status(report):
-    """Recompute report status from entry status distribution."""
+def update_report_status(report):
+    """Recompute report status from entry status distribution.
+
+    Public because a collection run closes its report through here too, so
+    a report reads the same whether its entries were applied during the run
+    or during a review.
+    """
     report.update_summary()
 
     statuses = set(report.entries.values_list("status", flat=True).distinct())

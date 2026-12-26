@@ -57,6 +57,13 @@ Every collector follows the same pattern:
 3. If `_should_apply()` returns `True` (i.e. `detect_only=False`),
    perform the mutation and call `_mark_entry_applied()`.
 
+The mutation and `_mark_entry_applied()` belong in one
+`transaction.atomic()` block per fact, so a failure between them leaves
+neither half behind. Read from the device before opening it: a transaction
+must not stay open across a network call. The interface address and chassis
+module paths work this way; the remaining direct-apply paths still commit
+each write on its own.
+
 A second apply path (`netbox_facts/helpers/applier.py`) re-implements the
 same handlers in a per-entry-savepoint form so reviewers can selectively
 apply pending entries from a detect-only report. The dispatch table is

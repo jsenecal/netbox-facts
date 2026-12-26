@@ -17,6 +17,10 @@ from .models import FactsReportEntry
 #: the report, so whoever may view reports sees them wherever they appear.
 ENTRY_TAB_PERMISSION = "netbox_facts.view_factsreport"
 
+#: Permission gating every lifecycle transition, and the bulk buttons that
+#: offer them.
+ENTRY_APPLY_PERMISSION = "netbox_facts.apply_factsreport"
+
 
 class FactsReportEntryChildrenView(generic.ObjectChildrenView):
     """Base for the tabs that list FactsReportEntry rows under a parent."""

@@ -166,6 +166,7 @@ class DeviceOutcomeChoices(ChoiceSet):
     OUTCOME_UNREACHABLE = "unreachable"
     OUTCOME_AUTH_FAILED = "auth_failed"
     OUTCOME_DRIVER_ERROR = "driver_error"
+    OUTCOME_ERROR = "error"
     OUTCOME_SKIPPED_NO_IP = "skipped_no_ip"
     OUTCOME_SKIPPED_NO_DRIVER = "skipped_no_driver"
     OUTCOME_SKIPPED_INCOMPATIBLE = "skipped_incompatible"
@@ -175,6 +176,7 @@ class DeviceOutcomeChoices(ChoiceSet):
         (OUTCOME_UNREACHABLE, _("Unreachable"), "red"),
         (OUTCOME_AUTH_FAILED, _("Authentication failed"), "red"),
         (OUTCOME_DRIVER_ERROR, _("Driver error"), "orange"),
+        (OUTCOME_ERROR, _("Unexpected error"), "red"),
         (OUTCOME_SKIPPED_NO_IP, _("Skipped: no usable IP"), "gray"),
         (OUTCOME_SKIPPED_NO_DRIVER, _("Skipped: no driver"), "gray"),
         (OUTCOME_SKIPPED_INCOMPATIBLE, _("Skipped: incompatible driver"), "gray"),
@@ -183,14 +185,15 @@ class DeviceOutcomeChoices(ChoiceSet):
 
 # How the report page and the API group the outcomes into three numbers. The
 # split is between a fault to chase -- credentials refused, a driver the
-# deployment has not installed, a device that never answered -- and scope to
-# fix, where the plan held nothing to dial the device with in the first
-# place. Every outcome but OUTCOME_OK belongs to exactly one of the two,
+# deployment has not installed, a device that never answered, a collection
+# that broke partway -- and scope to fix, where the plan held nothing to
+# dial the device with in the first place. Every outcome but OUTCOME_OK belongs to exactly one of the two,
 # which is what lets the three counts be read as a partition.
 FAILED_DEVICE_OUTCOMES = (
     DeviceOutcomeChoices.OUTCOME_UNREACHABLE,
     DeviceOutcomeChoices.OUTCOME_AUTH_FAILED,
     DeviceOutcomeChoices.OUTCOME_DRIVER_ERROR,
+    DeviceOutcomeChoices.OUTCOME_ERROR,
 )
 SKIPPED_DEVICE_OUTCOMES = (
     DeviceOutcomeChoices.OUTCOME_SKIPPED_NO_IP,
