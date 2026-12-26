@@ -39,6 +39,20 @@ Releases prior to 1.0.x use the legacy `## VERSION (DATE)` heading style.
   value to censor it against. A clone now starts with the plan's other NAPALM
   driver options and no credentials. (#149)
 - `scheduled_at` is now honored instead of collected, validated and discarded: a plan with a future `scheduled_at` and no recurrence runs exactly once at that time (previously it got no job at all), and an interval plan with a future `scheduled_at` waits for it instead of starting its first run the moment the plan is saved. A `scheduled_at` already in the past schedules nothing, so editing a plan no longer triggers an unexpected run. A future-dated job also no longer sets the plan's status to `queued`, so the Run button and manual runs stay available while a plan waits for its slot. (#90)
+- The interfaces collector no longer collects interfaces and addresses excluded
+  by `valid_interfaces_re` on drivers without logical-interface data (#72).
+- IPv6 link-local addresses are no longer collected, so no shared `fe80::`
+  prefixes are created; existing `fe80::` records are kept and not flagged
+  stale (#77).
+- Junos ports whose speed reads `Auto` report the negotiated speed, and logical
+  interfaces report an MTU (#120).
+- Interfaces created by applying a report get the description, enabled state
+  and MTU the device reported, as in a run that applies directly (#73).
+- An address found on two devices is no longer moved back and forth: each
+  device gets its own record where NetBox allows duplicates, and a conflict is
+  reported otherwise (#76).
+- A MAC address that moved between interfaces is reported as changed with its
+  previous interface instead of confirmed (#74).
 - The Facts Reports and detect-only docs claimed `completed_at` is stamped
   "whenever the status reaches a non-Pending state"; that is wrong for
   `Partial`, which does not stamp it. Corrected to describe the real rule:

@@ -6,6 +6,7 @@ from typing import Any
 
 from dcim.models.device_components import Interface
 from dcim.models.devices import Device
+from django.db import transaction
 from django.db.models import Q
 from django.http import QueryDict
 from django.urls import reverse
@@ -238,27 +239,43 @@ def detect_interface_type(name):
     return "other"
 
 
-def get_or_create_interface(device, name):
+#: What a device reports about an interface that its creation carries over.
+INTERFACE_ATTRIBUTES = ("description", "is_enabled", "mtu")
+
+
+@transaction.atomic
+def get_or_create_interface(device, name, iface_data=None):
     """Look up an interface on a device, creating it if missing.
 
-    When created, the interface is tagged with the discovery tag and its type
-    is inferred from the name via detect_interface_type().
+    When created, the interface is tagged with the discovery tag, its type
+    is inferred from the name via detect_interface_type(), and it takes the
+    INTERFACE_ATTRIBUTES found in iface_data -- either what the driver
+    returned or the detected values of a report entry, which share keys.
     Sub-interfaces (containing '.') get their parent set to the physical interface.
+
+    Returns (Interface, bool).
     """
     try:
-        return device.vc_interfaces().get(name=name)
+        return device.vc_interfaces().get(name=name), False
     except Interface.DoesNotExist:
-        iface_type = detect_interface_type(name)
-        kwargs = {"device": device, "name": name, "type": iface_type}
-        if "." in name:
-            parent_name = name.rsplit(".", 1)[0]
-            try:
-                kwargs["parent"] = device.vc_interfaces().get(name=parent_name)
-            except Interface.DoesNotExist:
-                pass
-        nb_iface = Interface.objects.create(**kwargs)
-        nb_iface.tags.add(get_discovery_tag())
-        return nb_iface
+        pass
+
+    kwargs = {"device": device, "name": name, "type": detect_interface_type(name)}
+    if "." in name:
+        kwargs["parent"] = device.vc_interfaces().filter(name=name.rsplit(".", 1)[0]).first()
+
+    iface_data = iface_data or {}
+    if iface_data.get("description"):
+        kwargs["description"] = iface_data["description"][: Interface._meta.get_field("description").max_length]
+    if iface_data.get("is_enabled") is not None:
+        kwargs["enabled"] = iface_data["is_enabled"]
+    # Drivers stand in 0 or a negative number for an MTU they cannot read.
+    if (iface_data.get("mtu") or 0) > 0:
+        kwargs["mtu"] = iface_data["mtu"]
+
+    nb_iface = Interface.objects.create(**kwargs)
+    nb_iface.tags.add(get_discovery_tag())
+    return nb_iface, True
 
 
 def resolve_device_by_name(name):

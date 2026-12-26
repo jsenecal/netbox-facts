@@ -119,7 +119,8 @@ The plugin-wide `valid_interfaces_re` setting filters which interfaces a
 collector iterates. It is compiled once per run and applied to:
 
 - ARP / NDP entries grouped by interface.
-- Interface entries from `get_interfaces()`.
+- Interface entries from `get_interfaces()`, and the addresses reported by
+  `get_interfaces_ip()`.
 - Ethernet switching MAC entries.
 
 Interfaces whose names do not match are silently skipped.

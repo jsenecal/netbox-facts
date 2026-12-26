@@ -108,13 +108,12 @@ class EnhancedJunOSDriver(JunOSDriver):  # pylint: disable=abstract-method
             mac_raw = iface_data.get("mac_address")
             mac = napalm.base.helpers.convert(napalm.base.helpers.mac, mac_raw, "")
 
-            match_mtu = re.search(r"(\w+)", str(iface_data.get("mtu") or ""))
-            mtu = napalm.base.helpers.convert(int, match_mtu.group(0), 0) if match_mtu else 0
-
             speed = -1.0
             match = re.search(r"(\d+|[Aa]uto)(\w*)", iface_data.get("speed") or "")
             if match and match.group(1).lower() == "auto":
-                match = re.search(r"(\d+)(\w*)", iface_data.get("negotiated_speed") or "")
+                # This unit may follow a space ("10 Gbps"), unlike the one of
+                # the port's own speed ("10Gbps").
+                match = re.search(r"(\d+)\s*(\w*)", iface_data.get("negotiated_speed") or "")
             if match:
                 speed_value = napalm.base.helpers.convert(float, match.group(1), -1.0)
                 if speed_value != -1.0:
@@ -129,7 +128,7 @@ class EnhancedJunOSDriver(JunOSDriver):  # pylint: disable=abstract-method
                 "last_flapped": float(iface_data.get("last_flapped") or -1),
                 "mac_address": mac,
                 "speed": speed,
-                "mtu": mtu,
+                "mtu": self._parse_mtu(iface_data.get("mtu")),
                 "link_mode": iface_data.get("link_mode") or "",
                 "source_filtering": iface_data.get("source_filtering") or "",
                 "esi_value": iface_data.get("esi_value") or "",
@@ -154,6 +153,7 @@ class EnhancedJunOSDriver(JunOSDriver):  # pylint: disable=abstract-method
                 "description": liface_data.get("description") or "",
                 "is_up": liface_data.get("is_up", False),
                 "is_enabled": True if liface_data.get("is_enabled") is None else liface_data["is_enabled"],
+                "mtu": self._parse_mtu(liface_data.get("mtu")),
                 "encapsulation": liface_data.get("encapsulation") or "",
                 "vrf": liface_data.get("vrf") or "",
                 "esi_value": liface_data.get("esi_value") or "",
@@ -188,6 +188,12 @@ class EnhancedJunOSDriver(JunOSDriver):  # pylint: disable=abstract-method
                         for sub_sub_entry in sub_sub_modules.items():
                             sub_sub_dict, _ = _module_to_dict(sub_sub_entry, parent_name=sub_dict["name"])
                             yield sub_sub_dict
+
+    @staticmethod
+    def _parse_mtu(value):
+        """Return an MTU as an integer, or 0 when Junos gives none or "Unlimited"."""
+        match = re.search(r"\w+", str(value or ""))
+        return napalm.base.helpers.convert(int, match.group(0), 0) if match else 0
 
     @staticmethod
     def _parse_address_families(family_raw):
