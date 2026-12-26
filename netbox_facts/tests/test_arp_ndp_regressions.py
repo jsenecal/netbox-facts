@@ -1,11 +1,13 @@
 """Regression tests for ARP/NDP collector portability and VRF round-trip bugs."""
 
 import re
+from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
 from dcim.models.device_components import Interface
 from django.contrib.contenttypes.models import ContentType
 from django.test import TestCase
+from django.utils import timezone
 from extras.models.models import JournalEntry
 from ipam.models.ip import IPAddress, Prefix
 from ipam.models.vrfs import VRF
@@ -19,6 +21,7 @@ from netbox_facts.helpers.collector import NapalmCollector
 from netbox_facts.helpers.netbox import resolve_napalm_interfaces_ip_addresses, resolve_vrf
 from netbox_facts.models.facts_report import FactsReport
 from netbox_facts.models.mac import MACAddress
+from netbox_facts.models.orphans import OrphanCandidate
 from netbox_facts.napalm.junos import EnhancedJunOSDriver
 from netbox_facts.napalm.utils import junos_views
 from netbox_facts.tests.test_helpers import CollectorTestMixin
@@ -310,8 +313,8 @@ class ArpVrfScopingTest(ArpNdpCollectorTestMixin, TestCase):
         self.device = self._create_device("arp-scope-dev1")
         Interface.objects.create(device=self.device, name="Ethernet1", type="1000base-t")
 
-    def _run_arp(self, instance_name=None):
-        """Collect one neighbor on Ethernet1, in the global table or a named L3VRF."""
+    def _run_arp(self, instance_name=None, rows=(("Ethernet1", "10.7.0.50"),)):
+        """Collect neighbors, with Ethernet1 in the global table or a named L3VRF."""
         plan = self._create_plan(collector_type=CollectionTypeChoices.TYPE_ARP)
         collector = self._make_collector(plan)
         collector._current_device = self.device
@@ -319,7 +322,7 @@ class ArpVrfScopingTest(ArpNdpCollectorTestMixin, TestCase):
 
         driver = MagicMock()
         driver.get_arp_table.return_value = [
-            {"interface": "Ethernet1", "mac": "AA:BB:CC:DD:EE:70", "ip": "10.7.0.50", "age": 1.0},
+            {"interface": interface, "mac": "AA:BB:CC:DD:EE:70", "ip": ip, "age": 1.0} for interface, ip in rows
         ]
         driver.get_interfaces_ip.return_value = {"Ethernet1": {"ipv4": {"10.7.0.1": {"prefix_length": 24}}}}
         instances = self._default_instance_for("Ethernet1")
@@ -339,6 +342,16 @@ class ArpVrfScopingTest(ArpNdpCollectorTestMixin, TestCase):
         self.assertEqual(len(warnings), 1, warnings)
         self.assertIn("Could not find a VRF named `CUSTOMER_X`", warnings[0])
         self.assertFalse(IPAddress.objects.exists())
+
+    def test_unknown_vrf_is_reported_once_for_an_unsorted_table(self):
+        """Drivers sort the table by address, so an interface's rows need not be adjacent (issue #118)."""
+        Interface.objects.create(device=self.device, name="Ethernet2", type="1000base-t")
+
+        warnings = self._run_arp(
+            "CUSTOMER_X", rows=[("Ethernet1", "10.7.0.50"), ("Ethernet2", "10.7.1.50"), ("Ethernet1", "10.7.0.51")]
+        )
+
+        self.assertEqual(len([w for w in warnings if "CUSTOMER_X" in w]), 1, warnings)
 
     def test_duplicate_vrf_name_is_reported_and_skipped(self):
         """A VRF name NetBox holds twice cannot be resolved either (issue #118)."""
@@ -407,9 +420,18 @@ class ArpStaleSweepTest(ArpNdpCollectorTestMixin, TestCase):
         self.mac.ip_addresses.add(ip)
         return ip
 
-    def _run_arp(self, ip="10.8.0.50", skipped_row=None, instances=None, device=None, detect_only=True, grace=None):
+    def _run_arp(
+        self,
+        ip="10.8.0.50",
+        skipped_row=None,
+        instances=None,
+        device=None,
+        detect_only=True,
+        grace=None,
+        plan=None,
+    ):
         """Collect one modeled neighbor, plus an optional (interface, ip) row; return the report."""
-        plan = self._create_plan(
+        plan = plan or self._create_plan(
             collector_type=CollectionTypeChoices.TYPE_ARP,
             name=f"Plan-sweep-{FactsReport.objects.count()}",
             detect_only=detect_only,
@@ -518,6 +540,25 @@ class ArpStaleSweepTest(ArpNdpCollectorTestMixin, TestCase):
         self.assertEqual(entry.status, EntryStatusChoices.STATUS_APPLIED)
         self._assert_only_the_link_is_gone(ip, unrelated)
         self.assertEqual(self._stale(self._run_arp()), [])
+
+    def test_a_sighting_on_any_device_restarts_the_grace_period(self):
+        """An absence one device started does not outlive a sighting on another (issue #61)."""
+        other = self._create_device("arp-sweep-dev2")
+        self.mac.interfaces.add(Interface.objects.create(device=other, name="Ethernet1", type="1000base-t"))
+        ip = self._known_ip("10.8.0.99/24")
+        plan = self._create_plan(
+            collector_type=CollectionTypeChoices.TYPE_ARP, detect_only=False, stale_grace_days=3, name="Plan-shared"
+        )
+
+        self._run_arp(plan=plan)
+        OrphanCandidate.objects.filter(plan=plan, object_id=ip.pk).update(
+            first_missing=timezone.now() - timedelta(days=10)
+        )
+        self._run_arp(plan=plan, device=other, ip="10.8.0.99")
+        report = self._run_arp(plan=plan, device=other)
+
+        self.assertEqual(self._stale(report), [])
+        self.assertTrue(self.mac.ip_addresses.filter(pk=ip.pk).exists())
 
     def test_applying_a_stale_entry_unlinks_the_address(self):
         """An applied stale entry has done what it says (issue #61)."""

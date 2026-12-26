@@ -76,6 +76,7 @@ from netbox_facts.helpers.netbox import (
 )
 from netbox_facts.helpers.orphans import (
     forget_absences,
+    forget_sighted,
     mark_orphaned,
     record_absence,
     release_orphan_candidates,
@@ -449,7 +450,9 @@ class NapalmCollector:
         network_instances = dict(self._get_network_instances(driver))
 
         interfaces_ip = dict(resolve_napalm_interfaces_ip_addresses(driver.get_interfaces_ip(), network_instances))
-        table_as_list = list(table)
+        # Drivers may list neighbors by address; groupby() below needs each
+        # interface's rows together.
+        table_as_list = sorted(table, key=lambda row: str(row["interface"]))
 
         # Pre-fetch existing MACs in bulk to avoid N+1 queries
         all_macs = {entry["mac"] for entry in table_as_list if entry["mac"] and entry.get("state", "") != "unreachable"}
@@ -703,11 +706,16 @@ class NapalmCollector:
                 .distinct()
             )
             absent_ips = []
+            sighted_ids = []
             for ip_obj in known_ips:
                 # Compared by host: the stored mask may differ from the subnet's.
                 host = ipaddress.ip_address(str(ip_obj.address.ip))
                 if host not in seen_hosts_any_vrf and (host, ip_obj.vrf_id) not in seen_ips:
                     absent_ips.append(ip_obj)
+                else:
+                    sighted_ids.append(ip_obj.pk)
+            if self._grace_is_active:
+                forget_sighted(self.plan, IPAddress, sighted_ids)
             absent_ips = self._drop_ips_last_seen_elsewhere(absent_ips)
             for ip_obj in self._past_grace(self._current_device, IPAddress, absent_ips):
                 stale_entry = self._record_entry(

@@ -85,6 +85,7 @@ them. A run with `detect_only=False` therefore applies a stale IP by itself
 only when a
 [stale grace period](../getting-started/configuration.md#stale-grace-period)
 is set and has run out. Without one, the entry stays pending for review.
+Seeing the IP again on any device of the plan restarts the period.
 
 ## Stale detection
 
