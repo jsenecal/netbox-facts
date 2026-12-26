@@ -524,7 +524,12 @@ def _apply_stale_inventory_item(entry):
 
 
 def _apply_module(entry):
-    """Apply a chassis Module entry (NEW or CHANGED)."""
+    """Apply a chassis Module entry (NEW, CHANGED or CONFIRMED).
+
+    A CONFIRMED entry means the bay already holds the detected module, so
+    applying it writes nothing: the entry just points at the installed
+    Module, like an already-satisfied inventory item.
+    """
     dv = entry.detected_values
     module_bay_id = dv.get("module_bay_id")
     module_type_id = dv.get("module_type_id")
@@ -540,6 +545,10 @@ def _apply_module(entry):
         if mod is None:
             raise ValueError(f"No installed module in bay {bay.name} to update")
         mod = update_or_replace_module(entry.device, bay, mod, mod_type, serial)
+    else:
+        mod = getattr(bay, "installed_module", None)
+        if mod is None:
+            raise ValueError(f"No installed module in bay {bay.name} for a {entry.action} entry")
 
     set_entry_object(entry, mod)
 

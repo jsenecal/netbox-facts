@@ -815,6 +815,48 @@ class ApplyModuleTest(ApplierTestMixin, TestCase):
         existing_mod.refresh_from_db()
         self.assertEqual(existing_mod.serial, "NEW_SN")
 
+    def test_apply_confirmed_module_marks_entry_applied(self):
+        """Applying a CONFIRMED Module entry should keep the installed Module and mark the entry applied."""
+        bay = ModuleBay.objects.create(device=self.device, name="FPC 0")
+        mod_type = ModuleType.objects.create(
+            manufacturer=self.manufacturer,
+            model="MPC-MOD",
+            part_number="750-12345",
+        )
+        installed_mod = Module.objects.create(
+            device=self.device,
+            module_bay=bay,
+            module_type=mod_type,
+            serial="SAME_SN",
+        )
+        report = FactsReport.objects.create(collection_plan=self.plan)
+        entry = FactsReportEntry.objects.create(
+            report=report,
+            action=EntryActionChoices.ACTION_CONFIRMED,
+            collector_type=CollectionTypeChoices.TYPE_INVENTORY,
+            device=self.device,
+            object_repr="Module FPC 0",
+            detected_values={
+                "name": "FPC 0",
+                "component_name": "FPC 0",
+                "serial": "SAME_SN",
+                "part_id": "750-12345",
+                "module_bay_id": bay.pk,
+                "module_type_id": mod_type.pk,
+            },
+        )
+
+        applied, failed = apply_entries(report, [entry.pk])
+        self.assertEqual(applied, 1)
+        self.assertEqual(failed, 0)
+
+        installed_mod.refresh_from_db()
+        self.assertEqual(installed_mod.serial, "SAME_SN")
+        self.assertEqual(Module.objects.filter(device=self.device, module_bay=bay).count(), 1)
+        entry.refresh_from_db()
+        self.assertEqual(entry.status, EntryStatusChoices.STATUS_APPLIED)
+        self.assertEqual(entry.object_id, installed_mod.pk)
+
     def test_apply_stale_module(self):
         """Applying a STALE Module entry should delete the auto-discovered Module."""
         bay = ModuleBay.objects.create(device=self.device, name="FPC 1")
