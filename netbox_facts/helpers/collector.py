@@ -52,6 +52,7 @@ from netbox_facts.constants import AUTO_D_TAG_SLUG
 from netbox_facts.events import enqueue_report_ready
 from netbox_facts.exceptions import CollectionError
 from netbox_facts.helpers.change_hash import compute_change_hash
+from netbox_facts.helpers.current_state import mac_sighting_values, mac_sightings
 from netbox_facts.helpers.napalm import (
     get_network_instances_by_interface,
     parse_network_instances,
@@ -1746,8 +1747,16 @@ class NapalmCollector:
         if mac_table is None:
             return
         device = self._current_device
+        not_learned = 0
 
         for entry in mac_table:
+            # A static row is configuration and an inactive one is not in
+            # use: neither says a host was seen on the port. A driver that
+            # leaves the flags out is not claiming either.
+            if entry.get("static") or entry.get("active") is False:
+                not_learned += 1
+                continue
+
             mac_addr = entry.get("mac", "")
             if not mac_addr:
                 continue
@@ -1770,7 +1779,15 @@ class NapalmCollector:
                 continue
 
             existing_mac = MACAddress.objects.filter(mac_address=mac_addr).first()
-            action = EntryActionChoices.ACTION_CONFIRMED if existing_mac else EntryActionChoices.ACTION_NEW
+            if existing_mac is None:
+                action = EntryActionChoices.ACTION_NEW
+                current = {}
+            else:
+                sightings = mac_sightings(existing_mac)
+                action = (
+                    EntryActionChoices.ACTION_CONFIRMED if nb_iface in sightings else EntryActionChoices.ACTION_CHANGED
+                )
+                current = mac_sighting_values(existing_mac, sightings, device)
             detected = {
                 "mac": mac_addr,
                 "interface": iface_name,
@@ -1782,6 +1799,7 @@ class NapalmCollector:
                 collector_type=self._collector_type,
                 device=device,
                 detected_values=detected,
+                current_values=current,
                 object_instance=existing_mac,
                 entry_kind=EntryKindChoices.KIND_MAC_ADDRESS,
                 object_repr=(
@@ -1806,6 +1824,8 @@ class NapalmCollector:
                     l2_entry, netbox_mac, object_repr=self._entry_label(EntryKindChoices.KIND_MAC_ADDRESS, netbox_mac)
                 )
 
+        if not_learned:
+            self._log_info(f"Skipped {not_learned} static or inactive MAC table entries.")
         self._log_success("Ethernet switching collection completed")
 
     @property

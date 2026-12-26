@@ -825,6 +825,11 @@ def _apply_lldp_entry(entry, now):
     remote_device = resolve_device_by_name(remote_device_name)
     remote_iface = remote_device.vc_interfaces().get(name=remote_iface_name)
 
+    # Both ends of a link report it, so the cable may already be there from
+    # the other end's entry. Only a cable to somewhere else is a conflict.
+    if remote_iface in local_iface.link_peers:
+        set_entry_object(entry, local_iface.cable)
+        return
     if local_iface.cable_id is not None or remote_iface.cable_id is not None:
         raise ValueError("Interface already has a cable")
 

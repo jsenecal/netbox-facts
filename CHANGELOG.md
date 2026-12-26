@@ -54,6 +54,17 @@ Releases prior to 1.0.x use the legacy `## VERSION (DATE)` heading style.
   `apply_factsreport` / `run_collector` custom permissions. Documented so
   API consumers granted only the custom permissions are not surprised by a
   403.
+- Saving a MAC address whose linked vendor no longer matches its prefix no
+  longer fails when no vendor exists for the new prefix. The vendor is created
+  from the OUI registry, or cleared when the registry does not know the prefix.
+  (#87)
+- The ethernet switching collector no longer records static or inactive MAC
+  table entries as discovered MAC addresses. (#85)
+- A known MAC address seen on an interface it is not linked to is now reported
+  as `changed`, with the interfaces it is linked to as the current values,
+  instead of `confirmed`. Rediff shows the same interfaces. (#88)
+- Applying the LLDP entries from both ends of one link no longer marks the
+  second entry as failed; both point at the same cable. (#82)
 - The "Occurrences" column header on the MAC Address list was misspelled "Occurences". (#162)
 - The Details column for a CHANGED report entry now shows attributes newly reported by the device (detected-only keys) and attributes the device no longer reports (current-only keys), instead of silently dropping them from the diff; both render with an explicit "(not set)" marker on the missing side. (#133)
 - BGP peers already in IPAM with their interface mask (such as `/30`) are
