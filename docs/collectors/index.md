@@ -88,7 +88,7 @@ Four sweeps reconcile what a device no longer reports:
 
 | Sweep | Objects | What the removal does |
 |---|---|---|
-| `_ip_neighbors()` (ARP, NDP) | Auto-discovered IPs reachable through the device's MACs, filtered to the collector's address family | Records a `stale` entry |
+| `_ip_neighbors()` (ARP, NDP) | Auto-discovered IPs reachable through the device's MACs, filtered to the collector's address family | Unlinks the address from the device's MACs |
 | `_collect_chassis_inventory()` | Discovered `InventoryItem`s not reported by the chassis | Deletes the item |
 | `_collect_chassis_inventory()` | Auto-discovered `Module`s in bays the chassis did not report | Deletes the module |
 | `_detect_stale_ips()` (interfaces) | Auto-discovered IPs on the interfaces this run inspected | Unassigns the address |

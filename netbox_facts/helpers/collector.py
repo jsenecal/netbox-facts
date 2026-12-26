@@ -71,10 +71,12 @@ from netbox_facts.helpers.netbox import (
     resolve_napalm_interfaces_ip_addresses,
     resolve_napalm_network_instances,
     resolve_vrf,
+    unlink_stale_neighbor_ip,
     update_or_replace_module,
 )
 from netbox_facts.helpers.orphans import (
     forget_absences,
+    forget_sighted,
     mark_orphaned,
     record_absence,
     release_orphan_candidates,
@@ -448,7 +450,9 @@ class NapalmCollector:
         network_instances = dict(self._get_network_instances(driver))
 
         interfaces_ip = dict(resolve_napalm_interfaces_ip_addresses(driver.get_interfaces_ip(), network_instances))
-        table_as_list = list(table)
+        # Drivers may list neighbors by address; groupby() below needs each
+        # interface's rows together.
+        table_as_list = sorted(table, key=lambda row: str(row["interface"]))
 
         # Pre-fetch existing MACs in bulk to avoid N+1 queries
         all_macs = {entry["mac"] for entry in table_as_list if entry["mac"] and entry.get("state", "") != "unreachable"}
@@ -482,7 +486,20 @@ class NapalmCollector:
                 key = (str(ip_obj.address), ip_obj.vrf_id)
                 existing_ips_map[key] = ip_obj
 
-        seen_ips = set()  # Track (cidr_str, vrf_id) for stale detection
+        # Every live row counts as a sighting, including those the modeling
+        # checks below skip: a gap in NetBox does not make a neighbor absent.
+        seen_ips = set()  # (host, vrf_id) of rows whose routing table is known
+        seen_hosts_any_vrf = set()  # hosts of rows whose routing table is not
+        for row in table_as_list:
+            if not row["ip"] or not row["mac"] or row.get("state", "") == "unreachable":
+                continue
+            host = ipaddress.ip_address(str(row["ip"]))
+            row_instance = network_instances.get(row["interface"], {})
+            if "netbox_vrf" in row_instance:
+                row_vrf = row_instance["netbox_vrf"]
+                seen_ips.add((host, row_vrf.pk if row_vrf else None))
+            else:
+                seen_hosts_any_vrf.add(host)
 
         for interface_name, arp_data in groupby(table_as_list, key=lambda x: x["interface"]):
             # Skip interfaces that don't match the configured regex
@@ -506,6 +523,18 @@ class NapalmCollector:
                 self._log_warning(message)
                 continue
 
+            # An absent netbox_vrf key means the device VRF exists but could
+            # not be resolved in NetBox. Filing its neighbors in the global
+            # table would be wrong, so the whole interface is skipped.
+            ni_data = network_instances.get(interface_name, {})
+            if ni_data and "netbox_vrf" not in ni_data:
+                if ni_data.get("netbox_vrf_duplicate"):
+                    reason = duplicate_object_warning("VRF", ni_data["name"])
+                else:
+                    reason = f"Could not find a VRF named `{ni_data['name']}` in NetBox."
+                self._log_warning(f"{reason} Skipping neighbors on interface `{interface_name}`.")
+                continue
+
             # Get the IP information for this interface
             interface_ip_data = interfaces_ip.get(interface_name, {})
 
@@ -527,15 +556,6 @@ class NapalmCollector:
                 netbox_prefix_qs = Prefix.objects.none()
                 arp_ip = ipaddress.ip_address(str(arp_entry["ip"]))
                 for data in interface_ip_data.values():
-                    routing_instance = data.get("netbox_vrf", False)
-
-                    if routing_instance is False:
-                        self._log_warning(
-                            f"Could not find a VRF named `{data.get('routing_instance_name')}`"
-                            + f" in NetBox for interface `{interface_name}`."
-                        )
-                        continue
-
                     if arp_ip in data["ip_interface_object"].network:
                         ip_interface_object = ipaddress.ip_interface(f"{arp_ip}/{data['prefix_length']}")
                         routing_instance = data.get("netbox_vrf")
@@ -569,7 +589,6 @@ class NapalmCollector:
                 )
                 existing_ip = existing_ips_map.get(ip_cache_key)
                 ip_action = EntryActionChoices.ACTION_CONFIRMED if existing_ip else EntryActionChoices.ACTION_NEW
-                seen_ips.add(ip_cache_key)
 
                 # Store the VRF name (never str(VRF), which appends the route
                 # distinguisher) so the applier's name lookup round-trips.
@@ -677,7 +696,7 @@ class NapalmCollector:
         # Detect stale IPs: previously discovered IPs on this device
         # that are no longer present in the current ARP/NDP table.
         # Filter by IP family so ARP only flags v4, NDP only flags v6.
-        if self._current_device and seen_ips:
+        if self._current_device and (seen_ips or seen_hosts_any_vrf):
             ip_family = 6 if self._collector_type == CollectionTypeChoices.TYPE_NDP else 4
             device_macs = MACAddress.objects.filter(interfaces__in=self._current_device.vc_interfaces()).distinct()
             known_ips = (
@@ -686,9 +705,20 @@ class NapalmCollector:
                 .select_related("vrf")
                 .distinct()
             )
-            absent_ips = [ip for ip in known_ips if (str(ip.address), ip.vrf_id) not in seen_ips]
+            absent_ips = []
+            sighted_ids = []
+            for ip_obj in known_ips:
+                # Compared by host: the stored mask may differ from the subnet's.
+                host = ipaddress.ip_address(str(ip_obj.address.ip))
+                if host not in seen_hosts_any_vrf and (host, ip_obj.vrf_id) not in seen_ips:
+                    absent_ips.append(ip_obj)
+                else:
+                    sighted_ids.append(ip_obj.pk)
+            if self._grace_is_active:
+                forget_sighted(self.plan, IPAddress, sighted_ids)
+            absent_ips = self._drop_ips_last_seen_elsewhere(absent_ips)
             for ip_obj in self._past_grace(self._current_device, IPAddress, absent_ips):
-                self._record_entry(
+                stale_entry = self._record_entry(
                     action=EntryActionChoices.ACTION_STALE,
                     collector_type=self._collector_type,
                     device=self._current_device,
@@ -702,6 +732,38 @@ class NapalmCollector:
                     object_repr=self._entry_label(EntryKindChoices.KIND_IP_ADDRESS, ip_obj),
                 )
                 self._log_info(f"IP {ip_obj.address} not seen in current table — flagged as stale.")
+                # Idle hosts age out of neighbor tables, so a single absence is
+                # left for review: only a grace period makes it conclusive.
+                if self._should_apply() and self._grace_is_active:
+                    self._release_stale_grace(ip_obj)
+                    unlink_stale_neighbor_ip(
+                        self._current_device, ip_obj, self.plan.get_collector_type_display(), self._now
+                    )
+                    self._mark_entry_applied(stale_entry, ip_obj)
+
+    def _drop_ips_last_seen_elsewhere(self, ips):
+        """Leave out the addresses another device was the last to report.
+
+        A MAC can be known on several devices (a router pair, or a switch
+        that merely forwards its frames), and its addresses are reachable
+        through all of them. Only the device that last had an address in
+        its own table can tell that it is gone. An address with no recorded
+        sighting left is kept.
+        """
+        from netbox_facts.models.facts_report import FactsReportEntry
+
+        last_seen_by = dict(
+            FactsReportEntry.objects.filter(
+                object_type=ContentType.objects.get_for_model(IPAddress),
+                object_id__in=[ip.pk for ip in ips],
+                collector_type=self._collector_type,
+            )
+            .exclude(action=EntryActionChoices.ACTION_STALE)
+            .order_by("object_id", "-pk")
+            .distinct("object_id")
+            .values_list("object_id", "device_id")
+        )
+        return [ip for ip in ips if last_seen_by.get(ip.pk, self._current_device.pk) == self._current_device.pk]
 
     def arp(self, driver: NetworkDriver | EnhancedJunOSDriver):
         """Collect ARP table data from a device."""

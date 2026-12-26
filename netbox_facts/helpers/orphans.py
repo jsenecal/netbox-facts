@@ -20,6 +20,7 @@ logger = logging.getLogger("netbox_facts")
 __all__ = (
     "clear_orphan_mark",
     "forget_absences",
+    "forget_sighted",
     "mark_orphaned",
     "record_absence",
     "release_orphan_candidates",
@@ -121,6 +122,24 @@ def forget_absences(plan, device, model, absent_ids) -> None:
             device=device,
             content_type=ContentType.objects.get_for_model(model),
         ).exclude(object_id__in=absent_ids)
+    )
+
+
+def forget_sighted(plan, model, seen_ids) -> None:
+    """Forget a plan's grace rows for objects of one model it has just seen.
+
+    The counterpart of forget_absences for objects several devices can
+    report, such as a neighbor address. A plan keeps one clock per object,
+    so a sighting on any device has to stop it, whichever device's sweep
+    started it: a clock left running would let a later absence be acted on
+    without having waited out the period.
+    """
+    _settle(
+        OrphanCandidate.objects.filter(
+            plan=plan,
+            content_type=ContentType.objects.get_for_model(model),
+            object_id__in=seen_ids,
+        )
     )
 
 

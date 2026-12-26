@@ -179,7 +179,14 @@ def resolve_napalm_network_instances(
 
 
 def resolve_napalm_interfaces_ip_addresses(interfaces, network_instances=None):
-    """Parse interfaces and resolve IP addresses in NetBox."""
+    """Parse interfaces and resolve IP addresses in NetBox.
+
+    Both lookups are confined to the routing table the interface is in: its
+    VRF, or the global table when netbox_vrf is None. As in
+    resolve_napalm_network_instances, an absent netbox_vrf key means the
+    device VRF could not be resolved in NetBox; nothing can be matched for
+    such an interface, so its querysets are empty.
+    """
 
     if network_instances is None:
         network_instances = {}
@@ -187,6 +194,10 @@ def resolve_napalm_interfaces_ip_addresses(interfaces, network_instances=None):
     # Iterate over each interface
     for interface_name, interface_data in interfaces.items():
         network_instance_data = network_instances.get(interface_name, {})
+        # An interface no instance claims (or a driver without instance
+        # support) is taken to be in the global table.
+        instance = network_instance_data or {"netbox_vrf": None}
+        vrf_data = {"netbox_vrf": instance["netbox_vrf"]} if "netbox_vrf" in instance else {}
         new_data = {}
         # Iterate over each IP address family (IPv4, IPv6) and extract the IP addresses and metadata
         for data in interface_data.values():
@@ -196,22 +207,22 @@ def resolve_napalm_interfaces_ip_addresses(interfaces, network_instances=None):
                 address_with_length = ip_address + "/" + prefix_length
 
                 # Try to find an existing IPAddress object
-                ipa_kwargs = {"address": address_with_length}
-                if network_instance_data.get("netbox_vrf"):
-                    ipa_kwargs["vrf"] = network_instance_data.get("netbox_vrf")
-                ipa_qs = IPAddress.objects.filter(**ipa_kwargs)
+                ipa_qs = IPAddress.objects.none()
+                if vrf_data:
+                    ipa_qs = IPAddress.objects.filter(address=address_with_length, vrf=vrf_data["netbox_vrf"])
 
                 # Try to find an existing Prefix object
-                prefix_kwargs = {"prefix__net_contains_or_equals": address_with_length}
-                if network_instance_data.get("netbox_vrf"):
-                    prefix_kwargs["vrf"] = network_instance_data.get("netbox_vrf")
-                prefix_qs = Prefix.objects.filter(**prefix_kwargs)
+                prefix_qs = Prefix.objects.none()
+                if vrf_data:
+                    prefix_qs = Prefix.objects.filter(
+                        prefix__net_contains_or_equals=address_with_length, vrf=vrf_data["netbox_vrf"]
+                    )
 
                 ip_interface = ipaddress.ip_interface(address_with_length)
                 new_data[ip_address] = {
                     "netbox_ip_addresses": ipa_qs,
                     "netbox_prefixes": prefix_qs,
-                    "netbox_vrf": network_instance_data.get("netbox_vrf"),
+                    **vrf_data,
                     "routing_instance_name": network_instance_data.get("name"),
                     "ip_address": ip_address,
                     "prefix_length": prefix_length,
@@ -220,6 +231,37 @@ def resolve_napalm_interfaces_ip_addresses(interfaces, network_instances=None):
                 }
 
         yield interface_name, new_data
+
+
+def unlink_stale_neighbor_ip(device, nb_ip, collection, now):
+    """Drop the links between an address and the MACs seen on a device.
+
+    This is what a stale ARP/NDP entry amounts to: the device no longer
+    resolves the address to any MAC it knows. The IPAddress itself, its
+    interface assignment and its links to MACs of other devices are left
+    alone, since a neighbor table says nothing about those. The links carry
+    no change log, so a journal entry on the address keeps what they were.
+    """
+    from extras.choices import JournalEntryKindChoices
+    from extras.models.models import JournalEntry
+
+    from netbox_facts.models.mac import MACAddress
+
+    # Filtered in two steps: combining both relations in one queryset would
+    # yield a MAC once per matching interface.
+    device_macs = MACAddress.objects.filter(interfaces__in=device.vc_interfaces())
+    macs = list(nb_ip.mac_addresses.filter(pk__in=device_macs))
+    if not macs:
+        return
+
+    nb_ip.mac_addresses.remove(*macs)
+    links = ", ".join(get_absolute_url_markdown(mac, bold=True) for mac in macs)
+    JournalEntry.objects.create(
+        created=now,
+        assigned_object=nb_ip,
+        kind=JournalEntryKindChoices.KIND_INFO,
+        comments=f"No longer in the neighbor table of {device} ({collection} collection). Unlinked from MAC {links}.",
+    )
 
 
 def detect_interface_type(name):

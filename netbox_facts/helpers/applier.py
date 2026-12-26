@@ -36,6 +36,7 @@ from netbox_facts.helpers.netbox import (
     resolve_device_by_name,
     resolve_vrf,
     resolve_vrf_or_fail,
+    unlink_stale_neighbor_ip,
     update_or_replace_module,
 )
 from netbox_facts.helpers.orphans import release_orphan_candidates
@@ -392,8 +393,12 @@ def _apply_arp_entry(entry, now):
 
     The collector creates two entries per ARP/NDP hit, one of kind
     mac_address and one of kind ip_address. Each entry only creates or links
-    to its own object type.
+    to its own object type. A stale entry only ever concerns an address.
     """
+    if entry.action == EntryActionChoices.ACTION_STALE:
+        _apply_stale_neighbor_ip(entry, now)
+        return
+
     dv = entry.detected_values
     mac_addr = dv.get("mac", "")
     ip_str = dv.get("ip", "")
@@ -434,6 +439,17 @@ def _apply_arp_entry(entry, now):
             netbox_mac, _ = MACAddress.objects.get_or_create(mac_address=mac_addr)
             netbox_mac.ip_addresses.add(nb_ip)
         set_entry_object(entry, nb_ip)
+
+
+def _apply_stale_neighbor_ip(entry, now):
+    """Unlink a stale auto-discovered address from the device's MACs."""
+    nb_ip = entry.object
+    if nb_ip is None:
+        logger.warning("IP %s not found for stale entry %s", entry.current_values.get("ip"), entry.pk)
+        return
+    if not nb_ip.tags.filter(slug=AUTO_D_TAG_SLUG).exists():
+        raise ValueError(f"IP {nb_ip} is not automatically discovered (any more); leaving it alone")
+    unlink_stale_neighbor_ip(entry.device, nb_ip, entry.get_collector_type_display(), now)
 
 
 def _apply_ndp_entry(entry, now):
