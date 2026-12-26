@@ -23,15 +23,23 @@ Per neighbor:
 }
 ```
 
-Action: `confirmed` if an `IPAddress` already exists at `<address>/32`,
-else `new`.
+Action: `confirmed` if an `IPAddress` in the global table already documents
+the address, whatever its mask, else `new`. The command only reports the
+default routing instance, so an address that exists only inside a VRF is
+not a match.
 
 `object_repr` is
 `OSPF neighbor <ip|markdown link> (RID: <router_id>)`.
 
 ## Apply behavior
 
-- Get-or-create the `IPAddress` at `<address>/32` (auto-discovered tag).
+- Reuse the matching `IPAddress`, or create one in the global table
+  (auto-discovered tag). A new address takes the prefix length of the
+  local interface named in the output, read from the addresses assigned to
+  that interface in NetBox. It falls back to `/32` when the interface is
+  not documented or none of its networks contains the neighbor.
+- Several `IPAddress` rows for the same address are logged and skipped,
+  unless exactly one of them is a `/32`.
 - Record a single `JournalEntry` per device summarizing all neighbors.
 - If `netbox_routing` is installed, look up the device's
   `OSPFInstance` and log it (no row creation today).
