@@ -2,9 +2,10 @@ from unittest.mock import patch
 
 from dcim.choices import DeviceStatusChoices
 from django.test import TestCase
+from netaddr import EUI
 
 from netbox_facts.choices import CollectionTypeChoices
-from netbox_facts.models import CollectionPlan
+from netbox_facts.models import CollectionPlan, MACAddress, MACVendor
 
 
 class HandleCollectionJobChangeSignalTest(TestCase):
@@ -73,3 +74,35 @@ class HandleCollectionJobChangeSignalTest(TestCase):
         plan.save()
 
         mock_runner.enqueue_once.assert_not_called()
+
+
+class HandleMacChangeVendorMismatchTest(TestCase):
+    """A MAC whose linked vendor no longer matches its prefix still saves (issue #87)."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.old_vendor = MACVendor.objects.create(vendor_name="Old Vendor", mac_prefix=EUI("02:AA:BB:00:00:00"))
+        cls.mac = MACAddress.objects.create(mac_address="02:AA:BB:00:00:01")
+
+    def _move_mac_to(self, address):
+        mac = MACAddress.objects.get(pk=self.mac.pk)
+        self.assertEqual(mac.vendor, self.old_vendor)
+        mac.mac_address = address
+        mac.save()
+        stored = MACAddress.objects.get(pk=self.mac.pk)
+        self.assertEqual(mac.vendor, stored.vendor)
+        return stored
+
+    def test_registered_prefix_without_a_vendor_row_creates_one(self):
+        """The registry fallback serves a changed prefix as it does a new MAC."""
+        stored = self._move_mac_to("00:00:0C:00:00:01")
+
+        self.assertEqual(stored.vendor, MACVendor.objects.get_by_mac_address(stored.mac_address))
+        self.assertEqual(stored.vendor.vendor_name, stored.vendor_name_from_mac_address)
+
+    def test_unregistered_prefix_clears_the_stale_vendor(self):
+        """With no vendor to name, the link to the wrong one is dropped, not kept."""
+        stored = self._move_mac_to("02:CC:DD:00:00:01")
+
+        self.assertIsNone(stored.vendor)
+        self.assertTrue(MACVendor.objects.filter(pk=self.old_vendor.pk).exists())
