@@ -6,6 +6,7 @@ from typing import Any
 
 from dcim.models.device_components import Interface, InventoryItem
 from dcim.models.devices import Device
+from django.db import transaction
 from django.db.models import Q
 from django.http import QueryDict
 from django.urls import reverse
@@ -287,6 +288,7 @@ def duplicate_object_warning(label, value):
     return f"Duplicate {label} `{value}` objects in NetBox \u2014 manual cleanup required. Skipping."
 
 
+@transaction.atomic
 def get_or_create_mac(mac_addr):
     """Get or create a MACAddress, tagging with the discovery tag if created.
 
@@ -314,6 +316,7 @@ def claim_device_interface(netbox_mac, nb_iface):
     netbox_mac.device_interface = nb_iface
 
 
+@transaction.atomic
 def get_or_create_ip(address, vrf=None, **defaults):
     """Get or create an IPAddress, tagging with the discovery tag if created.
 
@@ -327,6 +330,56 @@ def get_or_create_ip(address, vrf=None, **defaults):
     if created:
         nb_ip.tags.add(get_discovery_tag())
     return nb_ip, created
+
+
+def find_host_ip(host, vrf=None):
+    """Return the IPAddress documenting a host in one table, or None.
+
+    A neighbor is reported as a bare address, while NetBox usually holds it
+    with the mask of the interface it sits on, so the mask is left out of
+    the match. The table is part of it: vrf=None means the global table,
+    not any table.
+
+    When several rows document the host, the one carrying the host mask is
+    the match. Without exactly one of those nothing says which row is
+    meant, and MultipleObjectsReturned is raised.
+    """
+    address = ipaddress.ip_address(host)
+    matches = list(IPAddress.objects.filter(address__net_host=str(address), vrf=vrf))
+    if len(matches) > 1:
+        matches = [nb_ip for nb_ip in matches if nb_ip.address.prefixlen == address.max_prefixlen]
+        if len(matches) != 1:
+            raise IPAddress.MultipleObjectsReturned(
+                f"Several IPAddress objects document {address} in {vrf or 'the global table'}; manual cleanup required"
+            )
+    return matches[0] if matches else None
+
+
+def get_or_create_host_ip(host, vrf=None, prefix_length=None, **defaults):
+    """Get the IPAddress documenting a host, creating it if there is none.
+
+    A new row takes the given prefix length, or the host mask (/32 or /128)
+    when the real one is not known. Returns (IPAddress, bool). Raises
+    MultipleObjectsReturned as find_host_ip does.
+    """
+    nb_ip = find_host_ip(host, vrf)
+    if nb_ip is not None:
+        return nb_ip, False
+    address = ipaddress.ip_address(host)
+    return get_or_create_ip(f"{address}/{prefix_length or address.max_prefixlen}", vrf=vrf, **defaults)
+
+
+def connected_prefix_length(device, interface_name, host):
+    """Return the prefix length a device's interface shares with a neighbor.
+
+    Read from the addresses NetBox has assigned to the interface. None when
+    the interface is not documented or none of its networks holds the host.
+    """
+    connected = IPAddress.objects.filter(
+        interface__in=device.vc_interfaces().filter(name=interface_name),
+        address__net_contains_or_equals=host,
+    )
+    return max((nb_ip.address.prefixlen for nb_ip in connected), default=None)
 
 
 def resolve_vrf(name):
@@ -368,6 +421,7 @@ def has_unowned_descendants(item):
     return item.get_descendants().exclude(pk__in=owned_inventory_items(item.device).values("pk")).exists()
 
 
+@transaction.atomic
 def create_module(device, module_bay, module_type, serial):
     """Create a Module with adopt/disable-replication flags, tagged with the discovery tag."""
     from dcim.models.modules import Module
@@ -385,6 +439,7 @@ def create_module(device, module_bay, module_type, serial):
     return mod
 
 
+@transaction.atomic
 def update_or_replace_module(device, bay, installed, module_type, serial):
     """Update an installed Module's serial, or replace it on a type change.
 

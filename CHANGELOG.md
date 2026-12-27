@@ -64,12 +64,41 @@ Releases prior to 1.0.x use the legacy `## VERSION (DATE)` heading style.
   403.
 - The "Occurrences" column header on the MAC Address list was misspelled "Occurences". (#162)
 - The Details column for a CHANGED report entry now shows attributes newly reported by the device (detected-only keys) and attributes the device no longer reports (current-only keys), instead of silently dropping them from the diff; both render with an explicit "(not set)" marker on the missing side. (#133)
+- BGP peers already in IPAM with their interface mask (such as `/30`) are
+  recognized instead of being reported as new and duplicated as `/32` or
+  `/128`. (#98)
+- An OSPF neighbor address that exists only inside a VRF is no longer reported
+  as confirmed. (#105)
+- OSPF neighbors already in IPAM with their real mask are no longer duplicated
+  as `/32`, and new ones take the prefix length of the local interface. (#106)
+- The device's local AS is the one most BGP peers report rather than the first
+  one seen, and invalid AS numbers such as 0 are never written. (#99)
+- `BGPRouter`, `BGPScope` and `BGPPeer` entries are marked applied when the run
+  itself creates the objects. (#96)
+- Detect-only BGP runs record the `BGPScope` and `BGPPeer` entries they were
+  missing, so applying the report creates the whole chain. (#97)
+- A named `BGPPeer` beside the discovered one, possible with netbox-routing
+  before 1.0, no longer aborts the run. (#102)
 - `CollectionPlan.run()` no longer starts a debugpy listener on `0.0.0.0:5678` and blocks the worker whenever a plan's free-form NAPALM arguments contain `debug: true`; the hook now requires `settings.DEBUG` to be True and binds to `127.0.0.1` only, and the `debug` key is stripped from the merged args returned by `get_napalm_args()` unconditionally so it never reaches the NAPALM driver. (#132)
 - The Collection Plans menu item now checks `view_collectionplan` instead of
   the nonexistent `view_collector`, and the `run_collector` and
   `view_collector_results` permissions checked by the Run button, run view,
   and Results tab are now declared on `CollectionPlan.Meta.permissions`, so
   these actions can be granted to non-superusers through Django groups. (#131)
+- An unexpected error on one device no longer stops the whole collection run.
+  The device is recorded with the new `error` outcome, the traceback is logged,
+  and the remaining devices are still collected. (#109)
+- A direct-apply run that leaves entries pending now finishes `Partial` or
+  `Pending` instead of `Applied`, so those entries appear in the review
+  backlog. (#107)
+- `recover_stale_jobs` no longer marks plans as stalled while their job is
+  waiting to start or their first run is in progress. It now also checks the
+  job queue, so Redis must be reachable. (#111)
+- Restore the bulk buttons and the select-all control on the report entry tabs
+  under NetBox 4.7.4 and later. (#204)
+- In direct-apply mode, interface addresses and chassis modules are now written
+  together with their report entry in one transaction, and a failed module
+  replacement no longer loses the old module. (#113)
 - The disabled Run button's tooltip now shows the actual reason a
   `CollectionPlan` cannot be run ("Plan is disabled" or "A run is already
   queued or in progress") instead of an empty tooltip; `ready` now derives

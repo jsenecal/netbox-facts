@@ -20,7 +20,11 @@ When disabled (apply mode):
 
 - The collector creates entries the same way, then marks each one
   `applied` immediately after the corresponding NetBox object is written.
-- The final report status is `Applied`.
+- An entry the collector cannot act on by itself, such as a VRF missing
+  from NetBox, stays `pending` for a reviewer.
+- The final report status is `Applied` when every entry was applied (or
+  there were none), and `Partial` or `Pending` when some or all of them
+  still await a decision. Such a report counts towards the review backlog.
 
 ## Action types
 
@@ -167,7 +171,7 @@ Two review-loop habits are worth knowing before you work a queue:
 
 ## Report status transitions
 
-`_update_report_status()` derives the report status from its entries:
+`update_report_status()` derives the report status from its entries:
 
 - All `pending` -> `Pending`.
 - All `applied` -> `Applied` (`completed_at` is set).

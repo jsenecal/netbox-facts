@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import re
+from collections import Counter
 from collections.abc import Generator
 from datetime import timedelta
 from functools import cached_property
@@ -18,6 +20,7 @@ from dcim.models.device_components import Interface, InventoryItem, ModuleBay
 from dcim.models.devices import Device
 from dcim.models.modules import Module, ModuleType
 from django.contrib.contenttypes.models import ContentType
+from django.db import transaction
 from django.db.models import CharField, Func
 from django.utils import timezone
 from extras.choices import JournalEntryKindChoices
@@ -34,6 +37,7 @@ from napalm.base.exceptions import (
     NapalmException,
 )
 from netbox.plugins.utils import get_plugin_config
+from rq.timeouts import BaseTimeoutException
 
 from netbox_facts.choices import (
     CollectionTypeChoices,
@@ -50,6 +54,7 @@ from netbox_facts.choices import (
 from netbox_facts.constants import AUTO_D_TAG_SLUG
 from netbox_facts.events import enqueue_report_ready
 from netbox_facts.exceptions import CollectionError
+from netbox_facts.helpers.applier import update_report_status
 from netbox_facts.helpers.change_hash import compute_change_hash
 from netbox_facts.helpers.napalm import (
     get_network_instances_by_interface,
@@ -59,12 +64,15 @@ from netbox_facts.helpers.napalm import (
 )
 from netbox_facts.helpers.netbox import (
     claim_device_interface,
+    connected_prefix_length,
     create_module,
     detect_interface_type,
     duplicate_object_warning,
+    find_host_ip,
     get_absolute_url_markdown,
     get_connection_ips,
     get_discovery_tag,
+    get_or_create_host_ip,
     get_or_create_ip,
     get_or_create_mac,
     has_unowned_descendants,
@@ -100,6 +108,7 @@ try:
 except ImportError:
     HAS_NETBOX_ROUTING = False
 
+logger = logging.getLogger("netbox_facts")
 
 #: How much of a failure a finalized report keeps. The field itself is
 #: unbounded text; the cap is here so that a traceback-sized exception string
@@ -125,6 +134,7 @@ class DeviceSkipReasons:
     NO_IP = "no_ip"
     UNREACHABLE = "unreachable"
     AUTH_FAILED = "auth_failed"
+    ERROR = "error"
 
     LABELS = {
         NO_DRIVER: "no NAPALM driver from platform",
@@ -133,6 +143,7 @@ class DeviceSkipReasons:
         NO_IP: "no usable IP address",
         UNREACHABLE: "unreachable",
         AUTH_FAILED: "authentication failed",
+        ERROR: "unexpected error",
     }
 
     OUTCOMES = {
@@ -142,6 +153,7 @@ class DeviceSkipReasons:
         NO_IP: DeviceOutcomeChoices.OUTCOME_SKIPPED_NO_IP,
         UNREACHABLE: DeviceOutcomeChoices.OUTCOME_UNREACHABLE,
         AUTH_FAILED: DeviceOutcomeChoices.OUTCOME_AUTH_FAILED,
+        ERROR: DeviceOutcomeChoices.OUTCOME_ERROR,
     }
 
 
@@ -195,6 +207,7 @@ class NapalmCollector:
         self._device_outcomes: list[FactsReportDeviceOutcome] = []
         self._device_skip_reason: str | None = None
         self._device_skip_detail: str = ""
+        self._dial_started: float | None = None
         self._suppressed_changes = 0
         self._skip_memory = {}
         self._objects_in_grace = 0
@@ -1001,6 +1014,7 @@ class NapalmCollector:
                 stale_mod.delete()
                 self._mark_entry_applied(stale_entry, device)
 
+    @transaction.atomic
     def _collect_chassis_module(
         self,
         device,
@@ -1022,6 +1036,9 @@ class NapalmCollector:
         Returns True when the ModuleBay was resolved (even if the ModuleType
         was not), False when no ModuleBay could be found for the component.
         The caller uses this to decide whether the stale-module sweep is safe.
+
+        One transaction per component, so the Module and the entry saying it
+        was applied are written together or not at all.
         """
         # Resolve parent Module for sub-module bay lookups
         parent_module = None
@@ -1545,8 +1562,13 @@ class NapalmCollector:
                 ip.save()
                 self._mark_entry_applied(entry, ip)
 
+    @transaction.atomic
     def _record_ip_entry(self, device, nb_li, cidr, net, netbox_vrf):
-        """Record and optionally apply a single IP address entry."""
+        """Record and optionally apply a single IP address entry.
+
+        One transaction per address, so the prefix, the address and the
+        entry saying they were applied are written together or not at all.
+        """
         li_name = nb_li.name
         vrf_name = netbox_vrf.name if netbox_vrf else None
 
@@ -1967,15 +1989,32 @@ class NapalmCollector:
             )
         self._log_success("EVPN collection completed")
 
+    def _match_neighbor_ip(self, host, vrf=None):
+        """Match a neighbor's address to the IPAddress documenting it.
+
+        Returns (existing_ip, action, ambiguous). An ambiguous host is
+        documented by several rows with nothing to choose between them: it
+        is not new, but there is no single object to link or apply to.
+        """
+        try:
+            existing_ip = find_host_ip(host, vrf)
+        except IPAddress.MultipleObjectsReturned:
+            self._log_warning(duplicate_object_warning("IP", host))
+            return None, EntryActionChoices.ACTION_CONFIRMED, True
+        if existing_ip is None:
+            return None, EntryActionChoices.ACTION_NEW, False
+        return existing_ip, EntryActionChoices.ACTION_CONFIRMED, False
+
     def bgp(self, driver: NetworkDriver):
         """Collect BGP data from a device using get_bgp_neighbors_detail()."""
-        from netbox_facts.helpers.applier import NO_RIR_MESSAGE, get_or_create_asn
+        from netbox_facts.helpers.applier import get_or_create_remote_asn
 
         bgp_data = self._napalm_rpc(driver.get_bgp_neighbors_detail, "BGP data")
         if bgp_data is None:
             return
         device = self._current_device
         self._bgp_routing_data = {"local_as": None, "vrfs": {}}
+        global_local_as, vrf_local_as = [], []
 
         for vrf_name, peers_by_as in bgp_data.items():
             # Resolve VRF (empty string or "global" means no VRF)
@@ -2003,22 +2042,14 @@ class NapalmCollector:
                     if not remote_address:
                         continue
 
-                    if self._bgp_routing_data["local_as"] is None:
-                        local_as_val = peer.get("local_as")
-                        if local_as_val is not None:
-                            self._bgp_routing_data["local_as"] = int(local_as_val)
+                    (vrf_local_as if nb_vrf else global_local_as).append(peer.get("local_as"))
 
-                    # Create IP address as /32 (IPv4) or /128 (IPv6)
                     try:
-                        ip_obj = ipaddress.ip_address(remote_address)
-                        prefix_len = 32 if ip_obj.version == 4 else 128
-                        ip_str = f"{remote_address}/{prefix_len}"
+                        existing_ip, ip_action, ambiguous = self._match_neighbor_ip(remote_address, nb_vrf)
                     except ValueError:
                         self._log_warning(f"Invalid IP address `{remote_address}`. Skipping.")
                         continue
 
-                    existing_ip = IPAddress.objects.filter(address=ip_str, vrf=nb_vrf).first()
-                    ip_action = EntryActionChoices.ACTION_CONFIRMED if existing_ip else EntryActionChoices.ACTION_NEW
                     detected = {
                         "remote_address": remote_address,
                         "remote_as": int(as_number),
@@ -2038,21 +2069,17 @@ class NapalmCollector:
                         ),
                     )
 
-                    if self._should_apply():
-                        # Get or create the remote ASN (requires an RIR)
-                        nb_asn = get_or_create_asn(as_number)
-                        if nb_asn is None:
-                            self._log_warning(NO_RIR_MESSAGE.format(as_number=as_number))
+                    if ambiguous:
+                        continue
 
-                        try:
-                            nb_ip, created = get_or_create_ip(
-                                ip_str,
-                                vrf=nb_vrf,
-                                description=f"BGP peer AS{as_number} discovered on {self._now}",
-                            )
-                        except IPAddress.MultipleObjectsReturned:
-                            self._log_warning(duplicate_object_warning("IP", ip_str))
-                            continue
+                    nb_ip, nb_asn = existing_ip, None
+                    if self._should_apply():
+                        nb_asn = get_or_create_remote_asn(as_number, self._log_warning)
+                        nb_ip, created = get_or_create_host_ip(
+                            remote_address,
+                            vrf=nb_vrf,
+                            description=f"BGP peer AS{as_number} discovered on {self._now}",
+                        )
                         if created:
                             JournalEntry.objects.create(
                                 created=self._now,
@@ -2075,21 +2102,57 @@ class NapalmCollector:
                             nb_ip,
                             object_repr=f"{self._entry_label(EntryKindChoices.KIND_BGP_PEER_IP, nb_ip)} AS{as_number}",
                         )
-                        self._bgp_routing_data["vrfs"].setdefault(vrf_name, []).append(
-                            {
-                                "remote_address": remote_address,
-                                "as_number": int(as_number),
-                                "nb_vrf": nb_vrf,
-                                "nb_ip": nb_ip,
-                                "nb_asn": nb_asn,
-                            }
-                        )
 
+                    self._bgp_routing_data["vrfs"].setdefault(vrf_name, []).append(
+                        {
+                            "remote_address": remote_address,
+                            "as_number": int(as_number),
+                            "nb_vrf": nb_vrf,
+                            "nb_ip": nb_ip,
+                            "nb_asn": nb_asn,
+                        }
+                    )
+
+        self._bgp_routing_data["local_as"] = self._device_local_as(global_local_as, vrf_local_as)
         self._bgp_routing_integration()
         self._log_success("BGP collection completed")
 
+    def _device_local_as(self, *reported):
+        """Return the device's own AS from what its peers report, or None.
+
+        A peer's local AS is not always the device's: a session can override
+        it, and a driver fills in 0 when the device did not say. The AS most
+        peers agree on is the device's. The groups of reported values are
+        given in order of trust, and the first holding a valid one decides.
+        """
+        from netbox_facts.helpers.applier import validate_as_number
+
+        for group in reported:
+            votes = Counter()
+            for value in group:
+                try:
+                    votes[validate_as_number(value)] += 1
+                except ValueError:
+                    continue
+            if not votes:
+                continue
+            most = max(votes.values())
+            leaders = sorted(as_number for as_number, count in votes.items() if count == most)
+            if len(leaders) == 1:
+                return leaders[0]
+            self._log_warning(
+                f"Could not determine the local AS: BGP peers are evenly split between {', '.join(map(str, leaders))}."
+            )
+            return None
+        return None
+
     def _bgp_routing_integration(self):
-        """Create BGPRouter/BGPScope/BGPPeer in netbox-routing if available."""
+        """Record BGPRouter/BGPScope/BGPPeer entries if netbox-routing is available.
+
+        Apply mode creates what is missing. A detect-only run proposes every
+        level even when the one above it does not exist yet: the applier
+        builds the chain in the order the entries are recorded.
+        """
         if not HAS_NETBOX_ROUTING:
             return
 
@@ -2099,47 +2162,34 @@ class NapalmCollector:
             return
 
         try:
-            from netbox_routing.models import BGPPeer, BGPRouter, BGPScope
+            from netbox_routing.models import BGPScope
         except (ImportError, RuntimeError):
             self._log_warning("netbox-routing models could not be loaded; skipping routing integration.")
             return
 
-        from django.contrib.contenttypes.models import ContentType
-        from ipam.models import ASN
-
-        from netbox_facts.helpers.applier import NO_RIR_MESSAGE, get_or_create_asn
+        from netbox_facts.helpers.applier import (
+            find_bgp_peer,
+            find_bgp_router,
+            get_or_create_bgp_peer,
+            get_or_create_bgp_router,
+            get_or_create_bgp_scope,
+        )
 
         device = self._current_device
-        device_ct = ContentType.objects.get_for_model(device)
-
-        # Resolve the local ASN; only apply mode may create it
-        if self._should_apply():
-            local_asn = get_or_create_asn(data["local_as"])
-            if local_asn is None:
-                self._log_warning(NO_RIR_MESSAGE.format(as_number=data["local_as"]))
-                return
-        else:
-            local_asn = ASN.objects.filter(asn=data["local_as"]).first()
 
         # BGPRouter
-        if self._should_apply():
-            bgp_router, router_created = BGPRouter.objects.get_or_create(
-                assigned_object_type=device_ct,
-                assigned_object_id=device.pk,
-                asn=local_asn,
-            )
-            if router_created:
-                bgp_router.tags.add(get_discovery_tag())
-        else:
-            bgp_router = BGPRouter.objects.filter(
-                assigned_object_type=device_ct,
-                assigned_object_id=device.pk,
-                asn=local_asn,
-            ).first()
-            router_created = bgp_router is None
+        try:
+            if self._should_apply():
+                bgp_router, router_created = get_or_create_bgp_router(device, data["local_as"])
+            else:
+                bgp_router = find_bgp_router(device, data["local_as"])
+                router_created = bgp_router is None
+        except ValueError as exc:
+            self._log_warning(f"Skipping routing integration: {exc}")
+            return
 
         router_action = EntryActionChoices.ACTION_NEW if router_created else EntryActionChoices.ACTION_CONFIRMED
-        self._record_entry(
+        router_entry = self._record_entry(
             action=router_action,
             collector_type=self._collector_type,
             device=device,
@@ -2149,36 +2199,27 @@ class NapalmCollector:
             object_repr=self._entry_label(EntryKindChoices.KIND_BGP_ROUTER, str(device)),
         )
 
+        if self._should_apply():
+            self._mark_entry_applied(router_entry, bgp_router)
+
         if router_created and self._should_apply():
             self._log_success(f"Created BGPRouter for {device} (AS{data['local_as']}).")
         elif bgp_router:
             self._log_info(f"Found existing BGPRouter for {device}.")
-
-        if not self._should_apply() and bgp_router is None:
-            # detect-only and router doesn't exist yet — can't create scope/peer
-            return
 
         # Per-VRF scopes and peers
         for vrf_name, peers in data["vrfs"].items():
             nb_vrf = peers[0]["nb_vrf"] if peers else None
 
             if self._should_apply():
-                bgp_scope, scope_created = BGPScope.objects.get_or_create(
-                    router=bgp_router,
-                    vrf=nb_vrf,
-                )
-                if scope_created:
-                    bgp_scope.tags.add(get_discovery_tag())
+                bgp_scope, scope_created = get_or_create_bgp_scope(bgp_router, nb_vrf)
             else:
-                bgp_scope = BGPScope.objects.filter(
-                    router=bgp_router,
-                    vrf=nb_vrf,
-                ).first()
+                bgp_scope = bgp_router and BGPScope.objects.filter(router=bgp_router, vrf=nb_vrf).first()
                 scope_created = bgp_scope is None
 
             scope_action = EntryActionChoices.ACTION_NEW if scope_created else EntryActionChoices.ACTION_CONFIRMED
             scope_label = vrf_name if nb_vrf else "global"
-            self._record_entry(
+            scope_entry = self._record_entry(
                 action=scope_action,
                 collector_type=self._collector_type,
                 device=device,
@@ -2187,33 +2228,21 @@ class NapalmCollector:
                 entry_kind=EntryKindChoices.KIND_BGP_SCOPE,
                 object_repr=f"{self._entry_label(EntryKindChoices.KIND_BGP_SCOPE, str(device))} {scope_label}",
             )
-
-            if not self._should_apply() and bgp_scope is None:
-                continue
+            if self._should_apply():
+                self._mark_entry_applied(scope_entry, bgp_scope)
 
             for peer_data in peers:
                 nb_ip = peer_data.get("nb_ip")
                 nb_asn = peer_data.get("nb_asn")
-                if nb_ip is None:
-                    continue
 
                 if self._should_apply():
-                    bgp_peer, peer_created = BGPPeer.objects.get_or_create(
-                        scope=bgp_scope,
-                        peer=nb_ip,
-                        defaults={"remote_as": nb_asn},
-                    )
-                    if peer_created:
-                        bgp_peer.tags.add(get_discovery_tag())
+                    bgp_peer, peer_created = get_or_create_bgp_peer(bgp_scope, nb_ip, nb_asn)
                 else:
-                    bgp_peer = BGPPeer.objects.filter(
-                        scope=bgp_scope,
-                        peer=nb_ip,
-                    ).first()
+                    bgp_peer = bgp_scope and nb_ip and find_bgp_peer(bgp_scope, nb_ip)
                     peer_created = bgp_peer is None
 
                 peer_action = EntryActionChoices.ACTION_NEW if peer_created else EntryActionChoices.ACTION_CONFIRMED
-                self._record_entry(
+                peer_entry = self._record_entry(
                     action=peer_action,
                     collector_type=self._collector_type,
                     device=device,
@@ -2230,6 +2259,8 @@ class NapalmCollector:
                         f" AS{peer_data['as_number']}"
                     ),
                 )
+                if self._should_apply():
+                    self._mark_entry_applied(peer_entry, bgp_peer)
 
     def ospf(self, driver: NetworkDriver):
         """Collect OSPF data. Dispatches to vendor-specific implementation."""
@@ -2266,8 +2297,9 @@ class NapalmCollector:
                 }
             )
 
-            existing_ip = IPAddress.objects.filter(address=f"{neighbor_ip}/32").first()
-            ip_action = EntryActionChoices.ACTION_CONFIRMED if existing_ip else EntryActionChoices.ACTION_NEW
+            # The command only covers the default routing instance, so the
+            # neighbor belongs to the global table.
+            existing_ip, ip_action, ambiguous = self._match_neighbor_ip(neighbor_ip)
             detected = {
                 "address": neighbor_ip,
                 "interface": iface_name,
@@ -2287,18 +2319,15 @@ class NapalmCollector:
                 ),
             )
 
-            if self._should_apply():
-                try:
-                    ip_obj, created = get_or_create_ip(
-                        f"{neighbor_ip}/32",
-                        description=(
-                            f"OSPF neighbor (Router ID: {router_id}) discovered on "
-                            f"{self._current_device} ({self._now.date()})"
-                        ),
-                    )
-                except IPAddress.MultipleObjectsReturned:
-                    self._log_warning(duplicate_object_warning("IP", f"{neighbor_ip}/32"))
-                    continue
+            if self._should_apply() and not ambiguous:
+                ip_obj, created = get_or_create_host_ip(
+                    neighbor_ip,
+                    prefix_length=connected_prefix_length(self._current_device, iface_name, neighbor_ip),
+                    description=(
+                        f"OSPF neighbor (Router ID: {router_id}) discovered on "
+                        f"{self._current_device} ({self._now.date()})"
+                    ),
+                )
                 if created:
                     self._log_success(
                         f"Created OSPF neighbor IP {get_absolute_url_markdown(ip_obj, bold=True)} "
@@ -2475,34 +2504,36 @@ class NapalmCollector:
             FactsReportDeviceOutcome.objects.bulk_create(self._device_outcomes)
             self._device_outcomes = []
 
-    def _finalize_report(self, status, error_message=""):
+    def _finalize_report(self, status=None, error_message=""):
         """Close the report out on the status the run ended on.
 
-        Both ends of execute() finish a report the same way -- write what
+        Every end of execute() finishes a report the same way -- write what
         the run learned about its devices, recompute the entry counts,
-        stamp the completion -- and differ only in the status they land on
-        and what they have to say about it, so the shape lives here once.
+        stamp the completion -- and differs only in the status it lands on
+        and what it has to say about it, so the shape lives here once.
+        Without an explicit status the report's own entries decide it.
         """
         self._record_device_outcomes()
-        self._report.update_summary()
+        update_report_status(self._report)
         self._report.completed_at = timezone.now()
-        self._report.status = status
+        if status is not None:
+            self._report.status = status
         self._report.error_message = error_message[:REPORT_ERROR_LENGTH]
         self._report.save(update_fields=["completed_at", "status", "error_message"])
 
     def _collect_one_device(self, device, collect):
-        """Run one device's pass, returning the seconds it was dialed for.
+        """Run one device's pass.
 
-        None means the run never got as far as a connection, so there is no
-        dial time to report; by then the reason has been logged and tallied.
-        Everything the device itself answered with, or failed to, happens
-        inside the timed region.
+        A pass that never gets as far as a connection leaves _dial_started
+        unset, so there is no dial time to report; by then the reason has
+        been logged and tallied. Everything the device itself answered
+        with, or failed to, happens after it is set.
         """
         # Resolved before any network access, so a device this plan cannot
         # collect from costs no connection to discover.
         resolved = self._resolve_device_driver(device)
         if resolved is None:
-            return None
+            return
         driver_class, self._current_driver_name = resolved
 
         try:
@@ -2513,9 +2544,9 @@ class NapalmCollector:
         except ValueError:
             self._log_warning("Device has no usable IP address configured. Skipping.")
             self._skip_device(DeviceSkipReasons.NO_IP)
-            return None
+            return
 
-        started = monotonic()
+        self._dial_started = monotonic()
         connected = False
         auth_detail = ""
         connection_detail = ""
@@ -2542,7 +2573,34 @@ class NapalmCollector:
                 self._skip_device(DeviceSkipReasons.AUTH_FAILED, auth_detail)
             else:
                 self._skip_device(DeviceSkipReasons.UNREACHABLE, connection_detail)
-        return round(monotonic() - started, 3)
+
+    def _collect_isolated(self, device, collect):
+        """Run one device's pass so that its failure stays its own.
+
+        Returns the seconds the device was dialed for, or None when it never
+        was. An unexpected error -- a payload shape no collector foresaw, a
+        write NetBox refused, a driver exception NAPALM does not translate --
+        says nothing about the devices still to come, so it becomes this
+        device's outcome and the run moves on. The traceback goes to the
+        application log, because the same path also catches plain defects.
+
+        The job timeout is the exception to that: it speaks for the whole
+        run and is raised only once, so swallowing it would leave the
+        remaining devices with no limit at all.
+        """
+        self._dial_started = None
+        try:
+            self._collect_one_device(device, collect)
+        except BaseTimeoutException:
+            raise
+        except Exception as exc:
+            detail = f"{type(exc).__name__}: {exc}"
+            logger.exception("Collection from device %s failed unexpectedly", device)
+            self._log_failure(f"Collection failed unexpectedly: {detail}")
+            self._skip_device(DeviceSkipReasons.ERROR, detail)
+        if self._dial_started is None:
+            return None
+        return round(monotonic() - self._dial_started, 3)
 
     def execute(self):
         """Execute the collection job."""
@@ -2581,7 +2639,7 @@ class NapalmCollector:
                 # rather than by the entry recorder: an entry may name a
                 # device other than the one being collected from.
                 entries_before = self._report.entries.count()
-                duration = self._collect_one_device(device, collect)
+                duration = self._collect_isolated(device, collect)
                 self._device_outcomes.append(
                     self._build_device_outcome(
                         device,
@@ -2592,26 +2650,32 @@ class NapalmCollector:
 
             self._log_run_summary()
         except Exception as exc:
-            # Safety net: fail the report on unhandled exceptions. The devices
-            # already accounted for are still written: a run that died on its
+            # Safety net for what is not one device's failure: the job
+            # timeout, or a database that stopped answering. The devices
+            # already accounted for are still written: a run that ended on its
             # fortieth device should not lose what the first thirty-nine said.
             self._finalize_report(ReportStatusChoices.STATUS_FAILED, str(exc))
             raise
         else:
             if self._device_count and not self._collected_count():
-                # Every device the run attempted was skipped or failed, so
-                # the report holds nothing to review. Saying so is the whole
-                # point: a report that sits Pending with no entries reads as
+                # No device the run attempted was collected to the end. Saying
+                # so is the whole point: a report that sits Pending with no entries reads as
                 # a clean run, and a plan that reaches none of its scope
                 # would stay invisible until someone read the job log.
                 self._finalize_report(
                     ReportStatusChoices.STATUS_FAILED,
                     self._nothing_collected_message(),
                 )
+            elif self._should_apply() and not self._report.entries.exists():
+                # A run that writes as it goes and found nothing to write
+                # leaves nothing to review; the entries alone would call
+                # the empty report Pending.
+                self._finalize_report(ReportStatusChoices.STATUS_APPLIED)
             else:
-                self._finalize_report(
-                    ReportStatusChoices.STATUS_APPLIED if self._should_apply() else ReportStatusChoices.STATUS_PENDING
-                )
+                # The mode does not decide this: a direct-apply run leaves
+                # some entries pending on purpose, a missing VRF for one,
+                # and those still need a reviewer.
+                self._finalize_report()
             # Announce the finished report once, after its counts and final
             # status are persisted, so event rules see what a reviewer would.
             enqueue_report_ready(self._report)
