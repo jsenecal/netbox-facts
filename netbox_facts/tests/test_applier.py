@@ -857,6 +857,34 @@ class ApplyModuleTest(ApplierTestMixin, TestCase):
         self.assertEqual(entry.status, EntryStatusChoices.STATUS_APPLIED)
         self.assertEqual(entry.object_id, installed_mod.pk)
 
+    def test_apply_confirmed_module_fails_when_bay_is_empty(self):
+        """A CONFIRMED Module entry whose bay was emptied since detection should fail with the reason."""
+        bay = ModuleBay.objects.create(device=self.device, name="FPC 0")
+        mod_type = ModuleType.objects.create(
+            manufacturer=self.manufacturer,
+            model="MPC-GONE",
+            part_number="750-12345",
+        )
+        report = FactsReport.objects.create(collection_plan=self.plan)
+        entry = FactsReportEntry.objects.create(
+            report=report,
+            action=EntryActionChoices.ACTION_CONFIRMED,
+            collector_type=CollectionTypeChoices.TYPE_INVENTORY,
+            device=self.device,
+            object_repr="Module FPC 0",
+            detected_values={
+                "serial": "SAME_SN",
+                "module_bay_id": bay.pk,
+                "module_type_id": mod_type.pk,
+            },
+        )
+
+        self.assertEqual(apply_entries(report, [entry.pk]), (0, 1))
+
+        entry.refresh_from_db()
+        self.assertEqual(entry.status, EntryStatusChoices.STATUS_FAILED)
+        self.assertIn("No installed module in bay FPC 0", entry.error_message)
+
     def test_apply_stale_module(self):
         """Applying a STALE Module entry should delete the auto-discovered Module."""
         bay = ModuleBay.objects.create(device=self.device, name="FPC 1")
