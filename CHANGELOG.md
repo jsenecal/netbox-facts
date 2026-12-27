@@ -22,6 +22,11 @@ Releases prior to 1.0.x use the legacy `## VERSION (DATE)` heading style.
 
 ### Fixed
 
+- Applying a pending `confirmed` Module entry raised `UnboundLocalError` in
+  `helpers/applier.py` because `_apply_module` only set the module for `new`
+  and `changed` actions, so every confirmed module the reviewer selected was
+  marked failed with a Python error message. A confirmed entry now points at
+  the installed Module and is marked applied without writing anything.
 - The MAC address detail page's Interfaces tab badge always showed 0 even
   when the tab listed rows. NetBox's own `dcim.MACAddress` model already
   owns the `mac_addresses` reverse name that the plugin's `interfaces` M2M
