@@ -111,10 +111,16 @@ class EntryDiffRow:
         return CHANGE_COLORS[self.change]
 
 
-def visible_labeled_keys(keys):
-    """Yield (key, label) pairs for sorted keys, skipping SKIP_FIELDS."""
+# Skipped keys that are worth a row after all once both sides hold a
+# different value: the interface usually says which subject an entry is
+# about, but for a MAC that moved it is the very thing that changed.
+MOVABLE_FIELDS = {"interface"}
+
+
+def visible_labeled_keys(keys, skip=SKIP_FIELDS):
+    """Yield (key, label) pairs for sorted keys, leaving out those in skip."""
     for key in sorted(keys):
-        if key in SKIP_FIELDS:
+        if key in skip:
             continue
         yield key, LABEL_MAP.get(key, key)
 
@@ -136,7 +142,7 @@ def build_entry_diff(entry):
         detected_keys = set(detected)
         current_keys = set(current)
 
-        for key, label in visible_labeled_keys(detected_keys & current_keys):
+        for key, label in visible_labeled_keys(detected_keys & current_keys, SKIP_FIELDS - MOVABLE_FIELDS):
             old, new = current[key], detected[key]
             if str(old) != str(new):
                 rows.append(EntryDiffRow(key, label, CHANGE_MODIFIED, old, new))

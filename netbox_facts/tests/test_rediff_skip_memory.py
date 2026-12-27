@@ -502,6 +502,26 @@ class RediffEntriesTest(RediffTestMixin, DjangoTestCase):
 
         self.assertEqual(rediff_entries(self.report, [entry.pk]), (1, 0, 0))
 
+    def test_rediff_keeps_showing_where_a_moved_mac_was_seen(self):
+        """The refreshed side names the linked port, not the one the entry proposes (issue #88)."""
+        old_port = Interface.objects.create(device=self.device, name="ge-0/0/41", type="1000base-t")
+        Interface.objects.create(device=self.device, name="ge-0/0/42", type="1000base-t")
+        mac = MACAddress.objects.create(mac_address="AA:BB:CC:DD:EE:42")
+        mac.interfaces.add(old_port)
+        entry = self.make_entry(
+            action=EntryActionChoices.ACTION_CHANGED,
+            entry_kind=EntryKindChoices.KIND_MAC_ADDRESS,
+            collector_type=CollectionTypeChoices.TYPE_L2,
+            object_repr="MACAddress AA:BB:CC:DD:EE:42",
+            detected_values={"mac": "AA:BB:CC:DD:EE:42", "interface": "ge-0/0/42"},
+            current_values={},
+        )
+
+        self.assertEqual(rediff_entries(self.report, [entry.pk]), (0, 1, 0))
+
+        entry.refresh_from_db()
+        self.assertEqual(entry.current_values, {"mac": "AA:BB:CC:DD:EE:42", "interface": "ge-0/0/41"})
+
     def test_rediff_resolves_an_ip_assigned_meanwhile(self):
         """An address someone assigned by hand needs no apply."""
         interface = Interface.objects.create(device=self.device, name="ge-0/0/5", type="1000base-t")

@@ -712,6 +712,33 @@ class EthernetSwitchingCollectorTest(CollectorTestMixin, TestCase):
 
         self.assertEqual(MACAddress.objects.count(), 0)
 
+    def test_ingests_only_live_learned_rows(self):
+        """Static and inactive rows are not learned MACs; absent flags mean nothing (issue #85)."""
+        plan = self._create_plan(collector_type=CollectionTypeChoices.TYPE_L2, name="Plan-ethsw-flags")
+        device = self._create_device("ethsw-dev4")
+        Interface.objects.create(device=device, name="Ethernet1", type="1000base-t")
+        collector = self._make_collector(plan)
+        collector._current_device = device
+
+        flags = {
+            "AA:BB:CC:DD:EE:20": {"static": False, "active": True},
+            "AA:BB:CC:DD:EE:21": {"static": True, "active": True},
+            "AA:BB:CC:DD:EE:22": {"static": False, "active": False},
+            "AA:BB:CC:DD:EE:23": {},
+            "AA:BB:CC:DD:EE:24": {"static": None, "active": None},
+        }
+        driver = MagicMock()
+        driver.get_mac_address_table.return_value = [
+            {"mac": mac, "interface": "Ethernet1", "vlan": 100, **row} for mac, row in flags.items()
+        ]
+
+        collector.ethernet_switching(driver)
+
+        self.assertEqual(
+            [str(mac.mac_address) for mac in MACAddress.objects.all()],
+            ["AA:BB:CC:DD:EE:20", "AA:BB:CC:DD:EE:23", "AA:BB:CC:DD:EE:24"],
+        )
+
 
 class LLDPCollectorTest(CollectorTestMixin, TestCase):
     """Tests for the lldp() collector method."""
@@ -1486,6 +1513,48 @@ class DetectOnlyEthernetSwitchingTest(CollectorTestMixin, TestCase):
         self.assertEqual(report.entries.count(), 1)
         self.assertEqual(report.entries.first().action, "new")
         self.assertEqual(report.entries.first().status, "pending")
+
+    def test_known_mac_is_changed_only_where_it_is_not_linked_yet(self):
+        """A port NetBox has not linked is a change showing where the MAC was (issue #88)."""
+        from netbox_facts.helpers.entry_display import build_entry_diff
+        from netbox_facts.models.facts_report import FactsReport
+
+        plan = self._create_plan(
+            collector_type=CollectionTypeChoices.TYPE_L2,
+            name="DetectOnly-ethsw-move",
+            detect_only=True,
+        )
+        device = self._create_device("detect-ethsw-move")
+        other = self._create_device("detect-ethsw-other")
+        old_port = Interface.objects.create(device=device, name="Ethernet1", type="1000base-t")
+        Interface.objects.create(device=device, name="Ethernet2", type="1000base-t")
+        uplink = Interface.objects.create(device=other, name="Ethernet1", type="1000base-t")
+        moved = MACAddress.objects.create(mac_address="AA:BB:CC:DD:EE:A1")
+        moved.interfaces.add(old_port, uplink)
+        settled = MACAddress.objects.create(mac_address="AA:BB:CC:DD:EE:A2")
+        settled.interfaces.add(old_port)
+        report = FactsReport.objects.create(collection_plan=plan)
+        collector = self._make_collector(plan)
+        collector._current_device = device
+        collector._report = report
+
+        driver = MagicMock()
+        driver.get_mac_address_table.return_value = [
+            {"mac": "AA:BB:CC:DD:EE:A1", "interface": "Ethernet2", "vlan": 100},
+            {"mac": "AA:BB:CC:DD:EE:A2", "interface": "Ethernet1", "vlan": 100},
+        ]
+
+        collector.ethernet_switching(driver)
+
+        moved_entry, settled_entry = report.entries.order_by("pk")
+        self.assertEqual(moved_entry.action, EntryActionChoices.ACTION_CHANGED)
+        self.assertEqual(
+            moved_entry.current_values,
+            {"mac": "AA:BB:CC:DD:EE:A1", "interface": "Ethernet1, detect-ethsw-other:Ethernet1"},
+        )
+        shown = {row.key: (row.current, row.detected) for row in build_entry_diff(moved_entry)}
+        self.assertEqual(shown["interface"], ("Ethernet1, detect-ethsw-other:Ethernet1", "Ethernet2"))
+        self.assertEqual(settled_entry.action, EntryActionChoices.ACTION_CONFIRMED)
 
 
 class DetectOnlyLLDPTest(CollectorTestMixin, TestCase):
