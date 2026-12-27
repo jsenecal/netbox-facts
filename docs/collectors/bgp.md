@@ -23,11 +23,13 @@ For every peer in every VRF, a peer-IP entry:
 }
 ```
 
-`remote_address` is normalized to a `/32` (IPv4) or `/128` (IPv6) before
-being matched against NetBox.
+`remote_address` is matched against NetBox by host, in the resolved VRF
+(or the global table) only. The mask is ignored, so a peer documented with
+its interface mask, such as `10.0.0.2/30`, is recognized.
 
-Action: `confirmed` if an `IPAddress` exists at that CIDR in the resolved
-VRF, else `new`.
+Action: `confirmed` if an `IPAddress` documents that host in the resolved
+VRF, else `new`. If several do, the one with the host mask (`/32` or
+`/128`) is used.
 
 A separate entry is emitted for every unknown VRF
 (`object_repr = "VRF <name>"`, action `new`). Apply creates the VRF.
@@ -36,9 +38,10 @@ A separate entry is emitted for every unknown VRF
 
 - Get-or-create an `ASN` for the remote AS. Requires that at least one
   `RIR` exists in NetBox; if none exists, the ASN creation is skipped
-  with a warning.
-- Get-or-create the `IPAddress` in the resolved VRF, tagged
-  auto-discovered.
+  with a warning. So is a number that is not a valid AS, such as the 0
+  some drivers report for a missing value.
+- Reuse the `IPAddress` documenting the host in the resolved VRF, or
+  create it as a `/32` (IPv4) or `/128` (IPv6), tagged auto-discovered.
 - Record a `JournalEntry` summarizing the peer when the IP is new.
 
 ## netbox-routing integration
@@ -51,9 +54,21 @@ collector additionally records:
 - One `BGPScope` per VRF (`object_repr = "BGPScope <device> <vrf|global>"`)
   keyed by `(router, vrf)`.
 - One `BGPPeer` per peer (`object_repr = "BGPPeer <ip> AS<asn>"`) keyed by
-  `(scope, peer_ip)`.
+  `(scope, peer_ip)`. An existing peer for that address is reused, named
+  or not.
 
-In detect-only mode these entries reflect what would be created. In apply
+The local AS is the one most global-table peers report, so that a per-peer
+`local-as` override does not decide it. VRF peers are only consulted when
+no global-table peer reports a valid AS. The routing integration is skipped,
+with a warning, when:
+
+- Peers are evenly split between several ASes.
+- The device already has an unnamed `BGPRouter` in a different AS.
+  netbox-routing allows only one unnamed router per device; correct, name
+  or delete it, then run the collection again.
+
+In detect-only mode these entries reflect what would be created, down to
+the peers of a router or scope that does not exist yet. In apply
 mode the rows are written immediately, all tagged
 **Automatically Discovered**.
 
@@ -61,7 +76,8 @@ The dedicated apply handlers
 (`_apply_bgp_router_entry`, `_apply_bgp_scope_entry`,
 `_apply_bgp_peer_routing_entry`) re-run the same `get_or_create` chain,
 so a pending detect-only entry can be applied later just like the inline
-path.
+path. Each handler creates whatever its object hangs off, so applying a
+`BGPPeer` entry alone also creates its router and scope.
 
 ## Without netbox-routing
 
@@ -83,5 +99,5 @@ then add `netbox_routing` to `PLUGINS` and migrate.
 - Unparseable IP (logged as a warning, peer skipped).
 - Unknown VRF (the missing-VRF entry is recorded; peers in that VRF are
   skipped this run).
-- Duplicate `IPAddress` or `ASN` rows (logged, skipped, manual cleanup
-  expected).
+- Several `IPAddress` rows for the same host in one VRF, unless exactly one
+  of them has the host mask (logged, skipped, manual cleanup expected).

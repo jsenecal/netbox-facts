@@ -193,7 +193,9 @@ starts from zero the next time it goes missing.
 
 The default is `0`, which disables the grace period entirely: no records
 are written and every sweep behaves exactly as it did before the setting
-existed. Each plan can override the setting with its own
+existed. The one exception is ARP and NDP: without a grace period, their
+`stale` entries wait for review even in an applying plan, since an idle
+host ages out of the neighbor table. Each plan can override the setting with its own
 `stale_grace_days` field -- blank follows the setting, `0` opts that plan
 out of a fleet-wide grace period. See
 [Stale grace period](../user-guide/collection-plans.md#stale-grace-period).

@@ -1,11 +1,19 @@
 """Tests for rate limiting, bulk import forms, and management commands."""
 
+from datetime import timedelta
 from io import StringIO
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
+from core.choices import JobStatusChoices
+from core.models import Job
 from dcim.choices import DeviceStatusChoices
+from django.contrib.contenttypes.models import ContentType
 from django.core.management import call_command
 from django.test import TestCase
+from django.utils import timezone
+from rq.exceptions import NoSuchJobError
+from rq.job import JobStatus
 
 from netbox_facts.choices import (
     CollectionTypeChoices,
@@ -98,6 +106,77 @@ class RecoverStaleJobsCommandTest(TestCase):
         self.working_plan.refresh_from_db()
         self.assertEqual(self.working_plan.status, CollectorStatusChoices.STALLED)
         self.assertIn("Recovered", out.getvalue())
+
+    def _recover(self, plan_status, job_status, rq_status, started=None, last_run=None):
+        """Run the command over a plan with one job, returning the plan's status.
+
+        An rq_status of None stands for a job the queue no longer knows.
+        """
+        CollectionPlan.objects.filter(pk=self.working_plan.pk).update(status=plan_status, last_run=last_run)
+        Job.objects.all().delete()
+        Job.objects.bulk_create(
+            [
+                Job(
+                    object_type=ContentType.objects.get_for_model(CollectionPlan),
+                    object_id=self.working_plan.pk,
+                    name="Facts Collection",
+                    status=job_status,
+                    started=started,
+                    job_id=uuid4(),
+                )
+            ]
+        )
+        fetch = MagicMock(side_effect=NoSuchJobError) if rq_status is None else MagicMock()
+        fetch.return_value.get_status.return_value = rq_status
+        with patch("netbox_facts.management.commands.recover_stale_jobs.RQJob.fetch", fetch):
+            call_command("recover_stale_jobs", stdout=StringIO())
+        return CollectionPlan.objects.values_list("status", flat=True).get(pk=self.working_plan.pk)
+
+    def test_leaves_plans_with_a_live_job_alone(self):
+        """#111: a job that has not started, or a first run underway, is an active job."""
+        now = timezone.now()
+        hour_ago = now - timedelta(hours=1)
+        queued, working = CollectorStatusChoices.QUEUED, CollectorStatusChoices.WORKING
+        pending, running = JobStatusChoices.STATUS_PENDING, JobStatusChoices.STATUS_RUNNING
+        cases = {
+            "queued, never run": (queued, pending, JobStatus.QUEUED, None, None),
+            "queued, run before": (queued, pending, JobStatus.QUEUED, None, hour_ago),
+            "queued, waiting for its schedule": (
+                queued,
+                JobStatusChoices.STATUS_SCHEDULED,
+                JobStatus.SCHEDULED,
+                None,
+                None,
+            ),
+            "first run underway": (working, running, JobStatus.STARTED, now, None),
+            "later run underway": (working, running, JobStatus.STARTED, now, hour_ago),
+        }
+        for name, case in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self._recover(*case), case[0])
+
+    def test_recovers_plans_whose_job_is_not_running_them(self):
+        """A job row outlives a killed worker or a lost queue; the plan must not."""
+        now = timezone.now()
+        hour_ago = now - timedelta(hours=1)
+        queued, working = CollectorStatusChoices.QUEUED, CollectorStatusChoices.WORKING
+        pending, running = JobStatusChoices.STATUS_PENDING, JobStatusChoices.STATUS_RUNNING
+        cases = {
+            "worker killed during the first run": (working, running, JobStatus.FAILED, now, None),
+            "queue lost": (queued, pending, None, None, None),
+            # The next occurrence cannot start while the plan reads as working.
+            "only the next occurrence is waiting": (
+                working,
+                JobStatusChoices.STATUS_SCHEDULED,
+                JobStatus.SCHEDULED,
+                None,
+                None,
+            ),
+            "leftover from before the last run": (working, running, JobStatus.STARTED, hour_ago, now),
+        }
+        for name, case in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self._recover(*case), CollectorStatusChoices.STALLED)
 
     def test_does_not_recover_idle_plan(self):
         """Idle plans should not be affected."""

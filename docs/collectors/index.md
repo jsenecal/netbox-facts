@@ -57,6 +57,13 @@ Every collector follows the same pattern:
 3. If `_should_apply()` returns `True` (i.e. `detect_only=False`),
    perform the mutation and call `_mark_entry_applied()`.
 
+The mutation and `_mark_entry_applied()` belong in one
+`transaction.atomic()` block per fact, so a failure between them leaves
+neither half behind. Read from the device before opening it: a transaction
+must not stay open across a network call. The interface address and chassis
+module paths work this way; the remaining direct-apply paths still commit
+each write on its own.
+
 A second apply path (`netbox_facts/helpers/applier.py`) re-implements the
 same handlers in a per-entry-savepoint form so reviewers can selectively
 apply pending entries from a detect-only report. The dispatch table is
@@ -88,7 +95,7 @@ Four sweeps reconcile what a device no longer reports:
 
 | Sweep | Objects | What the removal does |
 |---|---|---|
-| `_ip_neighbors()` (ARP, NDP) | Auto-discovered IPs reachable through the device's MACs, filtered to the collector's address family | Records a `stale` entry |
+| `_ip_neighbors()` (ARP, NDP) | Auto-discovered IPs reachable through the device's MACs, filtered to the collector's address family | Unlinks the address from the device's MACs |
 | `_collect_chassis_inventory()` | Discovered `InventoryItem`s not reported by the chassis | Deletes the item |
 | `_collect_chassis_inventory()` | Auto-discovered `Module`s in bays the chassis did not report | Deletes the module |
 | `_detect_stale_ips()` (interfaces) | Auto-discovered IPs on the interfaces this run inspected | Unassigns the address |
@@ -119,7 +126,8 @@ The plugin-wide `valid_interfaces_re` setting filters which interfaces a
 collector iterates. It is compiled once per run and applied to:
 
 - ARP / NDP entries grouped by interface.
-- Interface entries from `get_interfaces()`.
+- Interface entries from `get_interfaces()`, and the addresses reported by
+  `get_interfaces_ip()`.
 - Ethernet switching MAC entries.
 
 Interfaces whose names do not match are silently skipped.

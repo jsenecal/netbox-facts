@@ -30,7 +30,8 @@ from utilities.views import (
 
 from . import filtersets, forms, models, tables
 from .choices import EntryActionChoices, EntryStatusChoices
-from .entry_views import ENTRY_TAB_PERMISSION, FactsReportEntryChildrenView
+from .entry_actions import entry_actions_for_status
+from .entry_views import ENTRY_APPLY_PERMISSION, ENTRY_TAB_PERMISSION, FactsReportEntryChildrenView
 from .helpers.entry_display import build_apply_error_display, build_entry_diff
 from .models.collection_plan import SCOPE_DIMENSIONS
 
@@ -550,6 +551,27 @@ class EntryBulkExport(object_actions.BulkExport):
         return super().get_context(context, models.FactsReportEntry)
 
 
+class EntryBulkTransitions(object_actions.ObjectAction):
+    """The bulk buttons moving a tab's selected entries on in their lifecycle.
+
+    One action stands for the whole button group: which transitions a tab
+    offers depends on the status it lists, which the view already passes to
+    its template, and each button posts to a view of its own. Nothing here
+    resolves a URL from the action's name for that reason.
+    """
+
+    multi = True
+    template_name = "netbox_facts/buttons/entry_transitions.html"
+
+    @classmethod
+    def get_url(cls, obj):
+        return None
+
+    @classmethod
+    def get_context(cls, context, obj):
+        return {"report": context["object"], "entry_actions": context["entry_actions"]}
+
+
 class _EntryExportView(generic.ObjectListView):
     """NetBox's list-export machinery, pointed at one report's entries.
 
@@ -613,7 +635,9 @@ def _status_entries_view(status_value, status_label, weight):
     class _View(FactsReportEntryChildrenView):
         queryset = models.FactsReport.objects.all()
         filterset_form = forms.FactsReportEntryFilterForm
-        actions = (EntryBulkExport,)
+        actions = (
+            (EntryBulkExport, EntryBulkTransitions) if entry_actions_for_status(status_value) else (EntryBulkExport,)
+        )
         entry_status = status_value
         template_name = "netbox_facts/factsreport_entries.html"
         tab = ViewTab(
@@ -622,6 +646,17 @@ def _status_entries_view(status_value, status_label, weight):
             permission=ENTRY_TAB_PERMISSION,
             weight=weight,
         )
+
+        def get_permitted_actions(self, user, model=None):
+            """Withhold the transitions from whoever may not apply the report.
+
+            The permission is one on the report, while NetBox derives the
+            ones an action declares from the model being listed.
+            """
+            permitted = super().get_permitted_actions(user, model=model)
+            if user.has_perm(ENTRY_APPLY_PERMISSION):
+                return permitted
+            return [action for action in permitted if action is not EntryBulkTransitions]
 
         def get_children(self, request, parent):
             return parent.entries.for_status(status_value)
@@ -664,7 +699,7 @@ class FactsReportEntryActionView(BaseObjectView):
     queryset = models.FactsReport.objects.all()
 
     def get_required_permission(self):
-        return "netbox_facts.apply_factsreport"
+        return ENTRY_APPLY_PERMISSION
 
     def get(self, request, pk):
         return redirect("plugins:netbox_facts:factsreport", pk=pk)

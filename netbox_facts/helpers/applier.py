@@ -9,10 +9,11 @@ from dcim.models.modules import ModuleType
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 from extras.choices import JournalEntryKindChoices
 from extras.models.models import JournalEntry
-from ipam.models.ip import IPAddress, Prefix
+from ipam.models.ip import Prefix
 from ipam.models.vrfs import VRF
 from rest_framework.exceptions import ValidationError as DRFValidationError
 
@@ -26,16 +27,20 @@ from netbox_facts.choices import (
 )
 from netbox_facts.constants import AUTO_D_TAG_SLUG
 from netbox_facts.helpers.current_state import snapshot_entry
+from netbox_facts.helpers.interface_ips import assign_interface_ip, device_ip_record, plan_interface_ip
 from netbox_facts.helpers.netbox import (
     claim_device_interface,
+    connected_prefix_length,
     create_module,
     get_discovery_tag,
+    get_or_create_host_ip,
     get_or_create_interface,
     get_or_create_ip,
     get_or_create_mac,
     resolve_device_by_name,
     resolve_vrf,
     resolve_vrf_or_fail,
+    unlink_stale_neighbor_ip,
     update_or_replace_module,
 )
 from netbox_facts.helpers.orphans import release_orphan_candidates
@@ -94,7 +99,7 @@ def apply_entries(report, entry_pks):
                 failed += 1
                 logger.warning("Failed to apply entry %s: %s", entry.pk, exc)
 
-        _update_report_status(report)
+        update_report_status(report)
     return applied, failed
 
 
@@ -201,7 +206,7 @@ def skip_entries(report, entry_pks):
         EntryStatusChoices.STATUS_PENDING,
         EntryStatusChoices.STATUS_SKIPPED,
     )
-    _update_report_status(report)
+    update_report_status(report)
     return count
 
 
@@ -291,7 +296,7 @@ def rediff_entries(report, entry_pks):
         entry.save(update_fields=update_fields)
 
     if resolved:
-        _update_report_status(report)
+        update_report_status(report)
     return resolved, refreshed, unsupported
 
 
@@ -310,7 +315,7 @@ def unskip_entries(report, entry_pks):
         EntryStatusChoices.STATUS_SKIPPED,
         EntryStatusChoices.STATUS_PENDING,
     )
-    _update_report_status(report)
+    update_report_status(report)
     return count
 
 
@@ -326,8 +331,13 @@ def _review_status(statuses):
     return untouched if statuses <= {EntryStatusChoices.STATUS_PENDING} else half_decided
 
 
-def _update_report_status(report):
-    """Recompute report status from entry status distribution."""
+def update_report_status(report):
+    """Recompute report status from entry status distribution.
+
+    Public because a collection run closes its report through here too, so
+    a report reads the same whether its entries were applied during the run
+    or during a review.
+    """
     report.update_summary()
 
     statuses = set(report.entries.values_list("status", flat=True).distinct())
@@ -362,6 +372,21 @@ def set_entry_object(entry, obj):
         entry.object_id = obj.pk
 
 
+def validate_as_number(as_number):
+    """Return a reported AS number as an int, raising ValueError if it is not one.
+
+    Drivers fill the field with 0 when the device did not report it, and
+    get_or_create() saves without running the field's validators, so the
+    range is checked before a number is looked up or written.
+    """
+    from ipam.models import ASN
+
+    try:
+        return ASN._meta.get_field("asn").clean(as_number, None)
+    except DjangoValidationError as exc:
+        raise ValueError(f"Invalid AS number {as_number}") from exc
+
+
 def get_or_create_asn(as_number):
     """Get or create an ipam ASN, returning None when it cannot be created.
 
@@ -369,11 +394,11 @@ def get_or_create_asn(as_number):
     at least one RIR in NetBox. When the ASN does not already exist and no
     RIR is available, return None instead of letting the insert fail with an
     IntegrityError; callers decide whether a missing ASN is a warning or an
-    error.
+    error. Raises ValueError for a number that is not a valid AS.
     """
     from ipam.models import ASN, RIR
 
-    as_number = int(as_number)
+    as_number = validate_as_number(as_number)
     nb_asn = ASN.objects.filter(asn=as_number).first()
     if nb_asn is not None:
         return nb_asn
@@ -384,6 +409,110 @@ def get_or_create_asn(as_number):
     return nb_asn
 
 
+def get_or_create_remote_asn(as_number, warn):
+    """Get or create a BGP peer's ASN, or warn and return None.
+
+    The peer is worth recording without its ASN, so neither an invalid
+    number nor a missing RIR is an error here. ``warn`` takes the message.
+    """
+    try:
+        nb_asn = get_or_create_asn(as_number)
+    except ValueError as exc:
+        warn(str(exc))
+        return None
+    if nb_asn is None:
+        warn(NO_RIR_MESSAGE.format(as_number=as_number))
+    return nb_asn
+
+
+def find_bgp_router(device, as_number):
+    """Return the device's netbox-routing BGPRouter in an AS, or None.
+
+    None means one can be created. netbox-routing allows a device a single
+    unnamed router, so one in another AS blocks that: ValueError is raised,
+    since only the owner of that router can tell which AS is right.
+    """
+    from netbox_routing.models import BGPRouter
+
+    as_number = validate_as_number(as_number)
+    routers = BGPRouter.objects.filter(
+        assigned_object_type=ContentType.objects.get_for_model(device),
+        assigned_object_id=device.pk,
+    )
+    router = routers.filter(asn__asn=as_number).first()
+    if router is None:
+        unnamed = routers.filter(name__isnull=True).first()
+        if unnamed is not None:
+            raise ValueError(
+                f"{device} already has an unnamed BGPRouter ({unnamed}); correct, name or delete it "
+                f"before adding one in AS{as_number}"
+            )
+    return router
+
+
+@transaction.atomic
+def get_or_create_bgp_router(device, as_number):
+    """Get or create the device's BGPRouter in an AS, tagged if created.
+
+    Returns (BGPRouter, bool). Raises ValueError when the AS number is
+    invalid, no RIR exists to create its ASN under, or another router is
+    in the way.
+    """
+    from netbox_routing.models import BGPRouter
+
+    router = find_bgp_router(device, as_number)
+    if router is not None:
+        return router, False
+    asn_obj = get_or_create_asn(as_number)
+    if asn_obj is None:
+        raise ValueError(NO_RIR_MESSAGE.format(as_number=as_number))
+    router = BGPRouter.objects.create(assigned_object=device, asn=asn_obj)
+    router.tags.add(get_discovery_tag())
+    return router, True
+
+
+@transaction.atomic
+def get_or_create_bgp_scope(router, vrf):
+    """Get or create a router's BGPScope for a VRF, tagged if created.
+
+    Returns (BGPScope, bool).
+    """
+    from netbox_routing.models import BGPScope
+
+    scope, created = BGPScope.objects.get_or_create(router=router, vrf=vrf)
+    if created:
+        scope.tags.add(get_discovery_tag())
+    return scope, created
+
+
+def find_bgp_peer(scope, nb_ip):
+    """Return the BGPPeer for an address in a scope, or None.
+
+    netbox-routing before 1.0 also keys peers on their name, so one a user
+    named can sit beside the unnamed one a run created. Any of them
+    documents the session; the unnamed one is preferred.
+    """
+    from netbox_routing.models import BGPPeer
+
+    return BGPPeer.objects.filter(scope=scope, peer=nb_ip).order_by(F("name").asc(nulls_first=True), "pk").first()
+
+
+@transaction.atomic
+def get_or_create_bgp_peer(scope, nb_ip, remote_asn):
+    """Get or create the BGPPeer for an address in a scope, tagged if created.
+
+    Returns (BGPPeer, bool).
+    """
+    from netbox_routing.models import BGPPeer
+
+    peer = find_bgp_peer(scope, nb_ip)
+    if peer is not None:
+        return peer, False
+    peer = BGPPeer.objects.create(scope=scope, peer=nb_ip, remote_as=remote_asn)
+    peer.tags.add(get_discovery_tag())
+    return peer, True
+
+
 # --- Per-collector apply handlers ---
 
 
@@ -392,8 +521,12 @@ def _apply_arp_entry(entry, now):
 
     The collector creates two entries per ARP/NDP hit, one of kind
     mac_address and one of kind ip_address. Each entry only creates or links
-    to its own object type.
+    to its own object type. A stale entry only ever concerns an address.
     """
+    if entry.action == EntryActionChoices.ACTION_STALE:
+        _apply_stale_neighbor_ip(entry, now)
+        return
+
     dv = entry.detected_values
     mac_addr = dv.get("mac", "")
     ip_str = dv.get("ip", "")
@@ -434,6 +567,17 @@ def _apply_arp_entry(entry, now):
             netbox_mac, _ = MACAddress.objects.get_or_create(mac_address=mac_addr)
             netbox_mac.ip_addresses.add(nb_ip)
         set_entry_object(entry, nb_ip)
+
+
+def _apply_stale_neighbor_ip(entry, now):
+    """Unlink a stale auto-discovered address from the device's MACs."""
+    nb_ip = entry.object
+    if nb_ip is None:
+        logger.warning("IP %s not found for stale entry %s", entry.current_values.get("ip"), entry.pk)
+        return
+    if not nb_ip.tags.filter(slug=AUTO_D_TAG_SLUG).exists():
+        raise ValueError(f"IP {nb_ip} is not automatically discovered (any more); leaving it alone")
+    unlink_stale_neighbor_ip(entry.device, nb_ip, entry.get_collector_type_display(), now)
 
 
 def _apply_ndp_entry(entry, now):
@@ -588,6 +732,27 @@ def _apply_interfaces_entry(entry, now):
         _apply_interfaces_mac(entry, dv, now)
 
 
+def _reported_interface(entry, name):
+    """Return the interface an entry refers to, creating it if missing.
+
+    A LAG or address entry names an interface without describing it. The
+    report usually holds the entry that does, and entries can be applied
+    in any order, so a missing interface is created from that description.
+    """
+    try:
+        return entry.device.vc_interfaces().get(name=name)
+    except Interface.DoesNotExist:
+        pass
+
+    reported = entry.report.entries.filter(
+        device=entry.device,
+        entry_kind__in=(EntryKindChoices.KIND_INTERFACE, EntryKindChoices.KIND_INTERFACE_MAC),
+        detected_values__interface=name,
+    ).first()
+    nb_iface, _ = get_or_create_interface(entry.device, name, reported and reported.detected_values)
+    return nb_iface
+
+
 def _apply_interfaces_mac(entry, dv, now):
     """Apply an interface MAC entry, creating the interface if missing."""
     mac_addr = dv.get("mac_address", "")
@@ -595,7 +760,7 @@ def _apply_interfaces_mac(entry, dv, now):
 
     nb_iface = None
     if iface_name:
-        nb_iface = get_or_create_interface(entry.device, iface_name)
+        nb_iface, _ = get_or_create_interface(entry.device, iface_name, dv)
 
     if not mac_addr:
         # MAC-less interface entry (detect-only run against a missing
@@ -607,7 +772,11 @@ def _apply_interfaces_mac(entry, dv, now):
 
     netbox_mac, created = get_or_create_mac(mac_addr)
 
-    if nb_iface is not None:
+    # Only a changed entry told the reviewer that the MAC leaves another
+    # interface. Under any other action a holder found here is one of several
+    # interfaces sharing the MAC, or newer than the entry, and keeps it.
+    unclaimed = netbox_mac.device_interface_id is None
+    if nb_iface is not None and (unclaimed or entry.action == EntryActionChoices.ACTION_CHANGED):
         claim_device_interface(netbox_mac, nb_iface)
 
     netbox_mac.discovery_method = CollectionTypeChoices.TYPE_INTERFACES
@@ -620,8 +789,8 @@ def _apply_interfaces_lag(entry, dv):
     """Apply a LAG membership entry."""
     iface_name = dv["interface"]
     ae_name = dv["lag_parent"]
-    nb_iface = get_or_create_interface(entry.device, iface_name)
-    ae_iface = get_or_create_interface(entry.device, ae_name)
+    nb_iface = _reported_interface(entry, iface_name)
+    ae_iface = _reported_interface(entry, ae_name)
     nb_iface.lag = ae_iface
     nb_iface.save()
     set_entry_object(entry, nb_iface)
@@ -636,7 +805,7 @@ def _apply_interfaces_ip(entry, dv, now):
 
     vrf = resolve_vrf_or_fail(vrf_name)
 
-    nb_li = get_or_create_interface(entry.device, li_name)
+    nb_li = _reported_interface(entry, li_name)
 
     # Create prefix if non-host-route
     if prefix_str:
@@ -652,19 +821,10 @@ def _apply_interfaces_ip(entry, dv, now):
             if prefix_created:
                 nb_prefix.tags.add(get_discovery_tag())
 
-    # Create/get IPAddress
-    nb_ip, created = get_or_create_ip(
-        cidr,
-        vrf=vrf,
-        assigned_object=nb_li,
-        description=f"Discovered on {entry.device} ({now.date()})",
+    ip_plan = plan_interface_ip(entry.device, nb_li, cidr, vrf)
+    nb_ip, _ = assign_interface_ip(
+        ip_plan, nb_li, cidr, vrf, description=f"Discovered on {entry.device} ({now.date()})"
     )
-    if not created and nb_ip.assigned_object is None:
-        nb_ip.assigned_object = nb_li
-        nb_ip.save()
-    elif nb_ip.assigned_object != nb_li and nb_ip.tags.filter(slug=AUTO_D_TAG_SLUG).exists():
-        nb_ip.assigned_object = nb_li
-        nb_ip.save()
     set_entry_object(entry, nb_ip)
 
 
@@ -681,10 +841,9 @@ def _apply_stale_interfaces_ip(entry):
         except VRF.DoesNotExist:
             logger.warning("VRF %s not found for stale IP entry %s", vrf_name, entry.pk)
 
-    try:
-        nb_ip = IPAddress.objects.get(address=cidr, vrf=vrf)
-    except IPAddress.DoesNotExist:
-        logger.warning("IP %s not found for stale entry %s", cidr, entry.pk)
+    nb_ip = device_ip_record(entry.device, cidr, vrf, preferred_pk=entry.object_id)
+    if nb_ip is None:
+        logger.warning("IP %s not found on %s for stale entry %s", cidr, entry.device, entry.pk)
         return
 
     if not nb_ip.tags.filter(slug=AUTO_D_TAG_SLUG).exists():
@@ -712,6 +871,11 @@ def _apply_lldp_entry(entry, now):
     remote_device = resolve_device_by_name(remote_device_name)
     remote_iface = remote_device.vc_interfaces().get(name=remote_iface_name)
 
+    # Both ends of a link report it, so the cable may already be there from
+    # the other end's entry. Only a cable to somewhere else is a conflict.
+    if remote_iface in local_iface.link_peers:
+        set_entry_object(entry, local_iface.cable)
+        return
     if local_iface.cable_id is not None or remote_iface.cable_id is not None:
         raise ValueError("Interface already has a cable")
 
@@ -785,21 +949,14 @@ def _apply_bgp_entry(entry, now):
 
     nb_vrf = resolve_vrf_or_fail(vrf_name)
 
-    try:
-        ip_obj = ipaddress.ip_address(remote_address)
-        prefix_len = 32 if ip_obj.version == 4 else 128
-        ip_str = f"{remote_address}/{prefix_len}"
-    except ValueError as exc:
-        raise ValueError(f"Invalid IP: {remote_address}") from exc
-
-    nb_ip, created = get_or_create_ip(
-        ip_str,
+    nb_ip, created = get_or_create_host_ip(
+        remote_address,
         vrf=nb_vrf,
         description=f"BGP peer AS{as_number} discovered on {now}",
     )
 
-    if as_number is not None and get_or_create_asn(as_number) is None:
-        logger.warning("%s (BGP entry %s)", NO_RIR_MESSAGE.format(as_number=as_number), entry.pk)
+    if as_number is not None:
+        get_or_create_remote_asn(as_number, lambda message: logger.warning("%s (BGP entry %s)", message, entry.pk))
 
     set_entry_object(entry, nb_ip)
 
@@ -812,8 +969,9 @@ def _apply_ospf_entry(entry, now):
     if not address:
         return
 
-    ip_obj, created = get_or_create_ip(
-        f"{address}/32",
+    ip_obj, created = get_or_create_host_ip(
+        address,
+        prefix_length=connected_prefix_length(entry.device, dv.get("interface", ""), address),
         description=(
             f"OSPF neighbor (Router ID: {dv.get('router_id', '')}) discovered on {entry.device} ({now.date()})"
         ),
@@ -850,91 +1008,46 @@ def _apply_l2_circuits_entry(entry, now):
     set_entry_object(entry, entry.device)
 
 
-def _get_local_bgp_router(entry, local_as):
-    """Get or create the netbox-routing BGPRouter for an entry's device.
-
-    Resolves the device's local ASN first; ASN creation requires an RIR,
-    so an empty RIR table fails with a clear ValueError instead of an
-    IntegrityError. A router created here is tagged as auto-discovered.
-    """
-    from netbox_routing.models import BGPRouter
-
-    asn_obj = get_or_create_asn(local_as)
-    if asn_obj is None:
-        raise ValueError(NO_RIR_MESSAGE.format(as_number=local_as))
-
-    device = entry.device
-    router, created = BGPRouter.objects.get_or_create(
-        assigned_object_type=ContentType.objects.get_for_model(device),
-        assigned_object_id=device.pk,
-        asn=asn_obj,
-    )
-    if created:
-        router.tags.add(get_discovery_tag())
-    return router
-
-
 def _apply_bgp_router_entry(entry):
     """Create a BGPRouter from a detect-only report entry."""
     local_as = entry.detected_values.get("local_as")
     if local_as is None:
         raise ValueError("BGPRouter entry has no local_as")
 
-    router = _get_local_bgp_router(entry, local_as)
+    router, _ = get_or_create_bgp_router(entry.device, local_as)
     set_entry_object(entry, router)
 
 
 def _apply_bgp_scope_entry(entry):
     """Create a BGPScope from a detect-only report entry."""
-    from netbox_routing.models import BGPScope
-
     dv = entry.detected_values
-    router = _get_local_bgp_router(entry, dv.get("local_as"))
+    router, _ = get_or_create_bgp_router(entry.device, dv.get("local_as"))
     nb_vrf = resolve_vrf_or_fail(dv.get("vrf"))
 
-    scope, created = BGPScope.objects.get_or_create(
-        router=router,
-        vrf=nb_vrf,
-    )
-    if created:
-        scope.tags.add(get_discovery_tag())
+    scope, _ = get_or_create_bgp_scope(router, nb_vrf)
     set_entry_object(entry, scope)
 
 
 def _apply_bgp_peer_routing_entry(entry):
     """Create a BGPPeer (netbox-routing) from a detect-only report entry."""
-    from netbox_routing.models import BGPPeer, BGPScope
-
     dv = entry.detected_values
     remote_address = dv.get("remote_address", "")
     as_number = dv.get("remote_as")
 
     # Build chain: Router -> Scope
-    router = _get_local_bgp_router(entry, dv.get("local_as"))
+    router, _ = get_or_create_bgp_router(entry.device, dv.get("local_as"))
     nb_vrf = resolve_vrf_or_fail(dv.get("vrf"))
 
-    scope, _ = BGPScope.objects.get_or_create(
-        router=router,
-        vrf=nb_vrf,
-    )
+    scope, _ = get_or_create_bgp_scope(router, nb_vrf)
 
     # IP + remote ASN
-    ip_obj = ipaddress.ip_address(remote_address)
-    prefix_len = 32 if ip_obj.version == 4 else 128
-    ip_str = f"{remote_address}/{prefix_len}"
-    nb_ip, _ = get_or_create_ip(ip_str, vrf=nb_vrf)
+    nb_ip, _ = get_or_create_host_ip(remote_address, vrf=nb_vrf)
 
     nb_remote_asn = None
     if as_number is not None:
-        nb_remote_asn = get_or_create_asn(as_number)
+        nb_remote_asn = get_or_create_remote_asn(as_number, logger.warning)
 
-    peer, created = BGPPeer.objects.get_or_create(
-        scope=scope,
-        peer=nb_ip,
-        defaults={"remote_as": nb_remote_asn},
-    )
-    if created:
-        peer.tags.add(get_discovery_tag())
+    peer, _ = get_or_create_bgp_peer(scope, nb_ip, nb_remote_asn)
     set_entry_object(entry, peer)
 
 

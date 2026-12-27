@@ -16,6 +16,8 @@ disagree about what counts as the same change.
 import hashlib
 import json
 
+from netbox_facts.choices import EntryKindChoices
+
 __all__ = (
     "VOLATILE_FIELDS",
     "canonical_change_values",
@@ -45,10 +47,19 @@ VOLATILE_FIELDS = frozenset(
     }
 )
 
+# Keys that identify a change for some kinds only. The description of a
+# missing interface is a detail of creating it, like its MTU, so editing it
+# on the device is no reason to propose the interface again; that of an
+# inventory item is part of what applying the entry writes.
+VOLATILE_KIND_FIELDS = {
+    EntryKindChoices.KIND_INTERFACE: frozenset({"description"}),
+}
 
-def canonical_change_values(detected_values):
+
+def canonical_change_values(detected_values, entry_kind=None):
     """Return the part of a detected payload that identifies the change."""
-    return {key: value for key, value in (detected_values or {}).items() if key not in VOLATILE_FIELDS}
+    volatile = VOLATILE_FIELDS | VOLATILE_KIND_FIELDS.get(entry_kind, frozenset())
+    return {key: value for key, value in (detected_values or {}).items() if key not in volatile}
 
 
 def compute_change_hash(entry_kind, object_repr, detected_values):
@@ -65,7 +76,7 @@ def compute_change_hash(entry_kind, object_repr, detected_values):
         {
             "kind": entry_kind or "",
             "subject": object_repr or "",
-            "values": canonical_change_values(detected_values),
+            "values": canonical_change_values(detected_values, entry_kind),
         },
         sort_keys=True,
         separators=(",", ":"),

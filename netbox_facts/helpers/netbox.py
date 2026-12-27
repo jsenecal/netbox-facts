@@ -6,6 +6,7 @@ from typing import Any
 
 from dcim.models.device_components import Interface
 from dcim.models.devices import Device
+from django.db import transaction
 from django.db.models import Q
 from django.http import QueryDict
 from django.urls import reverse
@@ -179,7 +180,14 @@ def resolve_napalm_network_instances(
 
 
 def resolve_napalm_interfaces_ip_addresses(interfaces, network_instances=None):
-    """Parse interfaces and resolve IP addresses in NetBox."""
+    """Parse interfaces and resolve IP addresses in NetBox.
+
+    Both lookups are confined to the routing table the interface is in: its
+    VRF, or the global table when netbox_vrf is None. As in
+    resolve_napalm_network_instances, an absent netbox_vrf key means the
+    device VRF could not be resolved in NetBox; nothing can be matched for
+    such an interface, so its querysets are empty.
+    """
 
     if network_instances is None:
         network_instances = {}
@@ -187,6 +195,10 @@ def resolve_napalm_interfaces_ip_addresses(interfaces, network_instances=None):
     # Iterate over each interface
     for interface_name, interface_data in interfaces.items():
         network_instance_data = network_instances.get(interface_name, {})
+        # An interface no instance claims (or a driver without instance
+        # support) is taken to be in the global table.
+        instance = network_instance_data or {"netbox_vrf": None}
+        vrf_data = {"netbox_vrf": instance["netbox_vrf"]} if "netbox_vrf" in instance else {}
         new_data = {}
         # Iterate over each IP address family (IPv4, IPv6) and extract the IP addresses and metadata
         for data in interface_data.values():
@@ -196,22 +208,22 @@ def resolve_napalm_interfaces_ip_addresses(interfaces, network_instances=None):
                 address_with_length = ip_address + "/" + prefix_length
 
                 # Try to find an existing IPAddress object
-                ipa_kwargs = {"address": address_with_length}
-                if network_instance_data.get("netbox_vrf"):
-                    ipa_kwargs["vrf"] = network_instance_data.get("netbox_vrf")
-                ipa_qs = IPAddress.objects.filter(**ipa_kwargs)
+                ipa_qs = IPAddress.objects.none()
+                if vrf_data:
+                    ipa_qs = IPAddress.objects.filter(address=address_with_length, vrf=vrf_data["netbox_vrf"])
 
                 # Try to find an existing Prefix object
-                prefix_kwargs = {"prefix__net_contains_or_equals": address_with_length}
-                if network_instance_data.get("netbox_vrf"):
-                    prefix_kwargs["vrf"] = network_instance_data.get("netbox_vrf")
-                prefix_qs = Prefix.objects.filter(**prefix_kwargs)
+                prefix_qs = Prefix.objects.none()
+                if vrf_data:
+                    prefix_qs = Prefix.objects.filter(
+                        prefix__net_contains_or_equals=address_with_length, vrf=vrf_data["netbox_vrf"]
+                    )
 
                 ip_interface = ipaddress.ip_interface(address_with_length)
                 new_data[ip_address] = {
                     "netbox_ip_addresses": ipa_qs,
                     "netbox_prefixes": prefix_qs,
-                    "netbox_vrf": network_instance_data.get("netbox_vrf"),
+                    **vrf_data,
                     "routing_instance_name": network_instance_data.get("name"),
                     "ip_address": ip_address,
                     "prefix_length": prefix_length,
@@ -220,6 +232,37 @@ def resolve_napalm_interfaces_ip_addresses(interfaces, network_instances=None):
                 }
 
         yield interface_name, new_data
+
+
+def unlink_stale_neighbor_ip(device, nb_ip, collection, now):
+    """Drop the links between an address and the MACs seen on a device.
+
+    This is what a stale ARP/NDP entry amounts to: the device no longer
+    resolves the address to any MAC it knows. The IPAddress itself, its
+    interface assignment and its links to MACs of other devices are left
+    alone, since a neighbor table says nothing about those. The links carry
+    no change log, so a journal entry on the address keeps what they were.
+    """
+    from extras.choices import JournalEntryKindChoices
+    from extras.models.models import JournalEntry
+
+    from netbox_facts.models.mac import MACAddress
+
+    # Filtered in two steps: combining both relations in one queryset would
+    # yield a MAC once per matching interface.
+    device_macs = MACAddress.objects.filter(interfaces__in=device.vc_interfaces())
+    macs = list(nb_ip.mac_addresses.filter(pk__in=device_macs))
+    if not macs:
+        return
+
+    nb_ip.mac_addresses.remove(*macs)
+    links = ", ".join(get_absolute_url_markdown(mac, bold=True) for mac in macs)
+    JournalEntry.objects.create(
+        created=now,
+        assigned_object=nb_ip,
+        kind=JournalEntryKindChoices.KIND_INFO,
+        comments=f"No longer in the neighbor table of {device} ({collection} collection). Unlinked from MAC {links}.",
+    )
 
 
 def detect_interface_type(name):
@@ -238,27 +281,43 @@ def detect_interface_type(name):
     return "other"
 
 
-def get_or_create_interface(device, name):
+#: What a device reports about an interface that its creation carries over.
+INTERFACE_ATTRIBUTES = ("description", "is_enabled", "mtu")
+
+
+@transaction.atomic
+def get_or_create_interface(device, name, iface_data=None):
     """Look up an interface on a device, creating it if missing.
 
-    When created, the interface is tagged with the discovery tag and its type
-    is inferred from the name via detect_interface_type().
+    When created, the interface is tagged with the discovery tag, its type
+    is inferred from the name via detect_interface_type(), and it takes the
+    INTERFACE_ATTRIBUTES found in iface_data -- either what the driver
+    returned or the detected values of a report entry, which share keys.
     Sub-interfaces (containing '.') get their parent set to the physical interface.
+
+    Returns (Interface, bool).
     """
     try:
-        return device.vc_interfaces().get(name=name)
+        return device.vc_interfaces().get(name=name), False
     except Interface.DoesNotExist:
-        iface_type = detect_interface_type(name)
-        kwargs = {"device": device, "name": name, "type": iface_type}
-        if "." in name:
-            parent_name = name.rsplit(".", 1)[0]
-            try:
-                kwargs["parent"] = device.vc_interfaces().get(name=parent_name)
-            except Interface.DoesNotExist:
-                pass
-        nb_iface = Interface.objects.create(**kwargs)
-        nb_iface.tags.add(get_discovery_tag())
-        return nb_iface
+        pass
+
+    kwargs = {"device": device, "name": name, "type": detect_interface_type(name)}
+    if "." in name:
+        kwargs["parent"] = device.vc_interfaces().filter(name=name.rsplit(".", 1)[0]).first()
+
+    iface_data = iface_data or {}
+    if iface_data.get("description"):
+        kwargs["description"] = iface_data["description"][: Interface._meta.get_field("description").max_length]
+    if iface_data.get("is_enabled") is not None:
+        kwargs["enabled"] = iface_data["is_enabled"]
+    # Drivers stand in 0 or a negative number for an MTU they cannot read.
+    if (iface_data.get("mtu") or 0) > 0:
+        kwargs["mtu"] = iface_data["mtu"]
+
+    nb_iface = Interface.objects.create(**kwargs)
+    nb_iface.tags.add(get_discovery_tag())
+    return nb_iface, True
 
 
 def resolve_device_by_name(name):
@@ -287,6 +346,7 @@ def duplicate_object_warning(label, value):
     return f"Duplicate {label} `{value}` objects in NetBox \u2014 manual cleanup required. Skipping."
 
 
+@transaction.atomic
 def get_or_create_mac(mac_addr):
     """Get or create a MACAddress, tagging with the discovery tag if created.
 
@@ -314,6 +374,7 @@ def claim_device_interface(netbox_mac, nb_iface):
     netbox_mac.device_interface = nb_iface
 
 
+@transaction.atomic
 def get_or_create_ip(address, vrf=None, **defaults):
     """Get or create an IPAddress, tagging with the discovery tag if created.
 
@@ -327,6 +388,56 @@ def get_or_create_ip(address, vrf=None, **defaults):
     if created:
         nb_ip.tags.add(get_discovery_tag())
     return nb_ip, created
+
+
+def find_host_ip(host, vrf=None):
+    """Return the IPAddress documenting a host in one table, or None.
+
+    A neighbor is reported as a bare address, while NetBox usually holds it
+    with the mask of the interface it sits on, so the mask is left out of
+    the match. The table is part of it: vrf=None means the global table,
+    not any table.
+
+    When several rows document the host, the one carrying the host mask is
+    the match. Without exactly one of those nothing says which row is
+    meant, and MultipleObjectsReturned is raised.
+    """
+    address = ipaddress.ip_address(host)
+    matches = list(IPAddress.objects.filter(address__net_host=str(address), vrf=vrf))
+    if len(matches) > 1:
+        matches = [nb_ip for nb_ip in matches if nb_ip.address.prefixlen == address.max_prefixlen]
+        if len(matches) != 1:
+            raise IPAddress.MultipleObjectsReturned(
+                f"Several IPAddress objects document {address} in {vrf or 'the global table'}; manual cleanup required"
+            )
+    return matches[0] if matches else None
+
+
+def get_or_create_host_ip(host, vrf=None, prefix_length=None, **defaults):
+    """Get the IPAddress documenting a host, creating it if there is none.
+
+    A new row takes the given prefix length, or the host mask (/32 or /128)
+    when the real one is not known. Returns (IPAddress, bool). Raises
+    MultipleObjectsReturned as find_host_ip does.
+    """
+    nb_ip = find_host_ip(host, vrf)
+    if nb_ip is not None:
+        return nb_ip, False
+    address = ipaddress.ip_address(host)
+    return get_or_create_ip(f"{address}/{prefix_length or address.max_prefixlen}", vrf=vrf, **defaults)
+
+
+def connected_prefix_length(device, interface_name, host):
+    """Return the prefix length a device's interface shares with a neighbor.
+
+    Read from the addresses NetBox has assigned to the interface. None when
+    the interface is not documented or none of its networks holds the host.
+    """
+    connected = IPAddress.objects.filter(
+        interface__in=device.vc_interfaces().filter(name=interface_name),
+        address__net_contains_or_equals=host,
+    )
+    return max((nb_ip.address.prefixlen for nb_ip in connected), default=None)
 
 
 def resolve_vrf(name):
@@ -354,6 +465,7 @@ def resolve_vrf_or_fail(name):
         raise ValueError(f"VRF {name} not found; not applying into the global table") from exc
 
 
+@transaction.atomic
 def create_module(device, module_bay, module_type, serial):
     """Create a Module with adopt/disable-replication flags, tagged with the discovery tag."""
     from dcim.models.modules import Module
@@ -371,6 +483,7 @@ def create_module(device, module_bay, module_type, serial):
     return mod
 
 
+@transaction.atomic
 def update_or_replace_module(device, bay, installed, module_type, serial):
     """Update an installed Module's serial, or replace it on a type change.
 

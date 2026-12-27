@@ -3,11 +3,14 @@
 {% load i18n %}
 
 {% comment %}
-The bulk controls are status-aware: each tab offers only the transitions
+The bulk buttons are status-aware: each tab offers only the transitions
 its entries can make (apply/skip on pending, retry on failed, un-skip on
-skipped; the applied tab has nothing to offer). Everything here lives
-inside the bulk form, so the tab's status and an optional "select all
-matching" flag are submitted with the buttons and resolved server side.
+skipped; the applied tab has nothing to offer). They are rendered as one of
+the view's bulk actions, because NetBox leaves the whole bulk bar out, the
+block below included, when the view has no bulk action to show. Everything
+in the bar lives inside the bulk form, so the tab's status and an optional
+"select all matching" flag are submitted with the buttons and resolved
+server side.
 {% endcomment %}
 
 {% block table_controls %}
@@ -29,7 +32,6 @@ matching" flag are submitted with the buttons and resolved server side.
 
 {% block bulk_extra_controls %}
 {% if perms.netbox_facts.apply_factsreport and entry_actions %}
-{% with query=request.GET.urlencode %}
 <input type="hidden" name="entry_status" value="{{ entry_status }}" />
 
 {% if table.paginator.num_pages > 1 %}
@@ -42,14 +44,5 @@ matching" flag are submitted with the buttons and resolved server side.
     </label>
 </div>
 {% endif %}
-
-<div class="btn-group" role="group">
-    {% for action in entry_actions %}
-    <button type="submit" name="{{ action.name }}" formaction="{% url action.url_name pk=object.pk %}{% if query %}?{{ query }}{% endif %}" class="btn {{ action.css_class }}">
-        <i class="mdi {{ action.icon }}" aria-hidden="true"></i> {{ action.bulk_label }}
-    </button>
-    {% endfor %}
-</div>
-{% endwith %}
 {% endif %}
 {% endblock %}

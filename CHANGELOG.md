@@ -37,6 +37,21 @@ Releases prior to 1.0.x use the legacy `## VERSION (DATE)` heading style.
   list's "Occurrences" column was not affected: its `Count("interfaces")`
   annotation resolves the field declared on `MACAddress` directly and never
   needed the colliding reverse name. (#192)
+- ARP/NDP collection no longer files neighbors of an interface in the global
+  table when the device VRF is missing from NetBox or its name is ambiguous;
+  the interface is reported once and skipped. (#118)
+- ARP/NDP collection only accepts a covering prefix from the routing table the
+  neighbor was learned in. A global-table neighbor covered only by a prefix
+  inside a VRF is now skipped with a warning. (#117)
+- ARP/NDP stale detection no longer flags addresses that are in the table under
+  a different mask or in a skipped row, nor addresses another device was the
+  last to report. (#62)
+- Applying a stale ARP/NDP entry now removes the link between the address and
+  the device's MACs, with a journal entry on the address, instead of reporting
+  success without doing anything. Applying runs do the same on their own once a
+  stale grace period has run out; without a grace period the entry stays
+  pending for review. The IP address itself is never deleted or unassigned.
+  (#61)
 - Cloning a Collection Plan no longer carries its credentials into the new
   plan's creation link. NetBox renders cloned attributes into the link's
   querystring, so a stored username, password or enable secret ended up in
@@ -44,6 +59,20 @@ Releases prior to 1.0.x use the legacy `## VERSION (DATE)` heading style.
   value to censor it against. A clone now starts with the plan's other NAPALM
   driver options and no credentials. (#149)
 - `scheduled_at` is now honored instead of collected, validated and discarded: a plan with a future `scheduled_at` and no recurrence runs exactly once at that time (previously it got no job at all), and an interval plan with a future `scheduled_at` waits for it instead of starting its first run the moment the plan is saved. A `scheduled_at` already in the past schedules nothing, so editing a plan no longer triggers an unexpected run. A future-dated job also no longer sets the plan's status to `queued`, so the Run button and manual runs stay available while a plan waits for its slot. (#90)
+- The interfaces collector no longer collects interfaces and addresses excluded
+  by `valid_interfaces_re` on drivers without logical-interface data (#72).
+- IPv6 link-local addresses are no longer collected, so no shared `fe80::`
+  prefixes are created; existing `fe80::` records are kept and not flagged
+  stale (#77).
+- Junos ports whose speed reads `Auto` report the negotiated speed, and logical
+  interfaces report an MTU (#120).
+- Interfaces created by applying a report get the description, enabled state
+  and MTU the device reported, as in a run that applies directly (#73).
+- An address found on two devices is no longer moved back and forth: each
+  device gets its own record where NetBox allows duplicates, and a conflict is
+  reported otherwise (#76).
+- A MAC address that moved between interfaces is reported as changed with its
+  previous interface instead of confirmed (#74).
 - The Facts Reports and detect-only docs claimed `completed_at` is stamped
   "whenever the status reaches a non-Pending state"; that is wrong for
   `Partial`, which does not stamp it. Corrected to describe the real rule:
@@ -59,14 +88,54 @@ Releases prior to 1.0.x use the legacy `## VERSION (DATE)` heading style.
   `apply_factsreport` / `run_collector` custom permissions. Documented so
   API consumers granted only the custom permissions are not surprised by a
   403.
+- Saving a MAC address whose linked vendor no longer matches its prefix no
+  longer fails when no vendor exists for the new prefix. The vendor is created
+  from the OUI registry, or cleared when the registry does not know the prefix.
+  (#87)
+- The ethernet switching collector no longer records static or inactive MAC
+  table entries as discovered MAC addresses. (#85)
+- A known MAC address seen on an interface it is not linked to is now reported
+  as `changed`, with the interfaces it is linked to as the current values,
+  instead of `confirmed`. Rediff shows the same interfaces. (#88)
+- Applying the LLDP entries from both ends of one link no longer marks the
+  second entry as failed; both point at the same cable. (#82)
 - The "Occurrences" column header on the MAC Address list was misspelled "Occurences". (#162)
 - The Details column for a CHANGED report entry now shows attributes newly reported by the device (detected-only keys) and attributes the device no longer reports (current-only keys), instead of silently dropping them from the diff; both render with an explicit "(not set)" marker on the missing side. (#133)
+- BGP peers already in IPAM with their interface mask (such as `/30`) are
+  recognized instead of being reported as new and duplicated as `/32` or
+  `/128`. (#98)
+- An OSPF neighbor address that exists only inside a VRF is no longer reported
+  as confirmed. (#105)
+- OSPF neighbors already in IPAM with their real mask are no longer duplicated
+  as `/32`, and new ones take the prefix length of the local interface. (#106)
+- The device's local AS is the one most BGP peers report rather than the first
+  one seen, and invalid AS numbers such as 0 are never written. (#99)
+- `BGPRouter`, `BGPScope` and `BGPPeer` entries are marked applied when the run
+  itself creates the objects. (#96)
+- Detect-only BGP runs record the `BGPScope` and `BGPPeer` entries they were
+  missing, so applying the report creates the whole chain. (#97)
+- A named `BGPPeer` beside the discovered one, possible with netbox-routing
+  before 1.0, no longer aborts the run. (#102)
 - `CollectionPlan.run()` no longer starts a debugpy listener on `0.0.0.0:5678` and blocks the worker whenever a plan's free-form NAPALM arguments contain `debug: true`; the hook now requires `settings.DEBUG` to be True and binds to `127.0.0.1` only, and the `debug` key is stripped from the merged args returned by `get_napalm_args()` unconditionally so it never reaches the NAPALM driver. (#132)
 - The Collection Plans menu item now checks `view_collectionplan` instead of
   the nonexistent `view_collector`, and the `run_collector` and
   `view_collector_results` permissions checked by the Run button, run view,
   and Results tab are now declared on `CollectionPlan.Meta.permissions`, so
   these actions can be granted to non-superusers through Django groups. (#131)
+- An unexpected error on one device no longer stops the whole collection run.
+  The device is recorded with the new `error` outcome, the traceback is logged,
+  and the remaining devices are still collected. (#109)
+- A direct-apply run that leaves entries pending now finishes `Partial` or
+  `Pending` instead of `Applied`, so those entries appear in the review
+  backlog. (#107)
+- `recover_stale_jobs` no longer marks plans as stalled while their job is
+  waiting to start or their first run is in progress. It now also checks the
+  job queue, so Redis must be reachable. (#111)
+- Restore the bulk buttons and the select-all control on the report entry tabs
+  under NetBox 4.7.4 and later. (#204)
+- In direct-apply mode, interface addresses and chassis modules are now written
+  together with their report entry in one transaction, and a failed module
+  replacement no longer loses the old module. (#113)
 - The disabled Run button's tooltip now shows the actual reason a
   `CollectionPlan` cannot be run ("Plan is disabled" or "A run is already
   queued or in progress") instead of an empty tooltip; `ready` now derives

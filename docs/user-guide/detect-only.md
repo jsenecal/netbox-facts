@@ -20,7 +20,11 @@ When disabled (apply mode):
 
 - The collector creates entries the same way, then marks each one
   `applied` immediately after the corresponding NetBox object is written.
-- The final report status is `Applied`.
+- An entry the collector cannot act on by itself, such as a VRF missing
+  from NetBox, stays `pending` for a reviewer.
+- The final report status is `Applied` when every entry was applied (or
+  there were none), and `Partial` or `Pending` when some or all of them
+  still await a decision. Such a report counts towards the review backlog.
 
 ## Action types
 
@@ -31,7 +35,7 @@ When disabled (apply mode):
 | `new` | The fact was detected on the device and no matching object exists in NetBox yet. |
 | `changed` | A matching object exists in NetBox but its values differ from what the device reports. |
 | `confirmed` | The fact matches NetBox exactly. Entries are recorded for visibility; applying them is a no-op for most collectors. |
-| `stale` | The object exists in NetBox (and carries the **Automatically Discovered** tag) but was not seen during this run. Applying it removes or unassigns the object. With a [grace period](#stale-grace-period) configured, the entry is only recorded once the object has been missing for the whole period. |
+| `stale` | The object exists in NetBox (and carries the **Automatically Discovered** tag) but was not seen during this run. Applying it removes or unassigns the object; for ARP and NDP it only removes the link between the IP and the device's MACs. With a [grace period](#stale-grace-period) configured, the entry is only recorded once the object has been missing for the whole period. |
 
 ## Entry status
 
@@ -167,7 +171,7 @@ Two review-loop habits are worth knowing before you work a queue:
 
 ## Report status transitions
 
-`_update_report_status()` derives the report status from its entries:
+`update_report_status()` derives the report status from its entries:
 
 - All `pending` -> `Pending`.
 - All `applied` -> `Applied` (`completed_at` is set).
