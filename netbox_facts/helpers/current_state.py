@@ -27,7 +27,8 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from ipam.models.ip import IPAddress
 from ipam.models.vrfs import VRF
 
-from netbox_facts.choices import EntryActionChoices, EntryKindChoices
+from netbox_facts.choices import CollectionTypeChoices, EntryActionChoices, EntryKindChoices
+from netbox_facts.helpers.interface_ips import assignment_label, device_ip_record
 from netbox_facts.helpers.netbox import resolve_vrf
 from netbox_facts.models.mac import MACAddress, MACAddressInterfaceRelation
 
@@ -216,7 +217,11 @@ def _interface_mac_state(entry):
     if mac is None:
         return _absent(entry)
 
-    values = {"mac_address": str(mac.mac_address), "interface": interface.name if interface else None}
+    values = {
+        "mac_address": str(mac.mac_address),
+        "interface": interface.name if interface else None,
+        "device_interface": assignment_label(mac.device_interface, entry.device),
+    }
     return EntryCurrentState(values, mac, claimed and not _is_removal(entry))
 
 
@@ -254,6 +259,20 @@ def _ip_mac_link(mac_address, nb_ip):
     return mac is not None and mac.ip_addresses.filter(pk=nb_ip.pk).exists()
 
 
+def _entry_ip_record(entry, records, target):
+    """Pick the record of an address that an entry is about.
+
+    A shared address has one record per device. An assignment is about the
+    one on its own interface if that exists already, a removal about the
+    one its device still holds.
+    """
+    if target is not None:
+        records = sorted(records, key=lambda ip: ip.assigned_object != target)
+    elif _is_removal(entry):
+        records = sorted(records, key=lambda ip: getattr(ip.assigned_object, "device_id", None) != entry.device_id)
+    return records[0] if records else None
+
+
 def _ip_address_state(entry):
     """An address is satisfied by its assignment, or by the neighbor link.
 
@@ -276,7 +295,13 @@ def _ip_address_state(entry):
         # nothing can be said about it beyond leaving it for review.
         return EntryCurrentState({}, None, False)
 
-    nb_ip = IPAddress.objects.filter(address=address, vrf=vrf).first() if address else None
+    records = list(IPAddress.objects.filter(address=address, vrf=vrf)) if address else []
+    target_name = detected.get("logical_interface")
+    target = _device_interface(entry, target_name)
+    if _is_removal(entry) and entry.collector_type == CollectionTypeChoices.TYPE_INTERFACES:
+        nb_ip = device_ip_record(entry.device, address, vrf, preferred_pk=entry.object_id) if address else None
+    else:
+        nb_ip = _entry_ip_record(entry, records, target)
     if nb_ip is None:
         return _absent(entry)
 
@@ -284,12 +309,10 @@ def _ip_address_state(entry):
     values = {
         key: str(nb_ip.address),
         "vrf": nb_ip.vrf.name if nb_ip.vrf else None,
-        "assigned_object": str(assigned) if assigned is not None else None,
+        "assigned_object": assignment_label(assigned, entry.device),
     }
 
-    target_name = detected.get("logical_interface")
     if target_name:
-        target = _device_interface(entry, target_name)
         satisfied = target is not None and assigned == target
     else:
         satisfied = _ip_mac_link(detected.get("mac"), nb_ip)
