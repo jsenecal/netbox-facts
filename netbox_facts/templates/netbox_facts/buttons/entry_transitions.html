@@ -1,0 +1,9 @@
+{% with query=request.GET.urlencode %}
+<div class="btn-group" role="group">
+    {% for action in entry_actions %}
+    <button type="submit" name="{{ action.name }}" formaction="{% url action.url_name pk=report.pk %}{% if query %}?{{ query }}{% endif %}" class="btn {{ action.css_class }}">
+        <i class="mdi {{ action.icon }}" aria-hidden="true"></i> {{ action.bulk_label }}
+    </button>
+    {% endfor %}
+</div>
+{% endwith %}

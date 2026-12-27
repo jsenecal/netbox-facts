@@ -6,6 +6,7 @@ from typing import Any
 
 from dcim.models.device_components import Interface
 from dcim.models.devices import Device
+from django.db import transaction
 from django.db.models import Q
 from django.http import QueryDict
 from django.urls import reverse
@@ -287,6 +288,7 @@ def duplicate_object_warning(label, value):
     return f"Duplicate {label} `{value}` objects in NetBox \u2014 manual cleanup required. Skipping."
 
 
+@transaction.atomic
 def get_or_create_mac(mac_addr):
     """Get or create a MACAddress, tagging with the discovery tag if created.
 
@@ -314,6 +316,7 @@ def claim_device_interface(netbox_mac, nb_iface):
     netbox_mac.device_interface = nb_iface
 
 
+@transaction.atomic
 def get_or_create_ip(address, vrf=None, **defaults):
     """Get or create an IPAddress, tagging with the discovery tag if created.
 
@@ -404,6 +407,7 @@ def resolve_vrf_or_fail(name):
         raise ValueError(f"VRF {name} not found; not applying into the global table") from exc
 
 
+@transaction.atomic
 def create_module(device, module_bay, module_type, serial):
     """Create a Module with adopt/disable-replication flags, tagged with the discovery tag."""
     from dcim.models.modules import Module
@@ -421,6 +425,7 @@ def create_module(device, module_bay, module_type, serial):
     return mod
 
 
+@transaction.atomic
 def update_or_replace_module(device, bay, installed, module_type, serial):
     """Update an installed Module's serial, or replace it on a type change.
 

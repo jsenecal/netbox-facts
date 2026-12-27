@@ -68,18 +68,25 @@ categories its run-summary log line tallies:
 | `unreachable` | Every connection attempt failed. | yes |
 | `auth_failed` | The device refused the credentials. | yes |
 | `driver_error` | The NAPALM driver named by the device's platform is not installed. | no |
+| `error` | Collecting from the device failed in a way the run did not foresee: an unexpected payload, a write NetBox rejected, a driver exception NAPALM does not translate. | usually |
 | `skipped_no_ip` | No usable IP address for the plan's connection target. | no |
 | `skipped_no_driver` | The device has no platform and the plan names no driver. | no |
 | `skipped_incompatible` | The collector has no implementation for the device's driver. | no |
 
 A device is dialed only once its driver and an address have been resolved,
-which is why the three pre-dial outcomes carry no `duration`: there was no
+which is why the pre-dial outcomes carry no `duration`: there was no
 connection to time. `unreachable` and `auth_failed` do carry one -- how
 long a device took to not answer is worth knowing.
 
+An `error` ends that device's collection only; the run carries on with the
+next device. `message` names the exception, the run log repeats it, and the
+full traceback goes to the `netbox_facts` application logger. Entries the
+device produced before the error are kept on the report. The one thing that
+still stops the whole run is the job timeout.
+
 The report page shows three numbers for a run -- collected, failed and
-skipped -- where failed covers the outcomes above that were dialed and did
-not work out, and skipped covers the ones that were never dialed. The
+skipped -- where failed covers `unreachable`, `auth_failed`,
+`driver_error` and `error`, and skipped covers the `skipped_*` ones. The
 first is a fault to chase, the second is plan scope to fix. The **Devices**
 tab lists the rows themselves, badged with the number of devices
 attempted, with the outcome as a colored badge, the dial time and the
@@ -108,7 +115,7 @@ with the device rather than with the report.
 ## Status reconciliation
 
 `FactsReport.status` is derived from its entries by
-`netbox_facts.helpers.applier._update_report_status()`:
+`netbox_facts.helpers.applier.update_report_status()`:
 
 | Entry distribution | Resulting status |
 |---|---|
@@ -119,7 +126,11 @@ with the device rather than with the report.
 | No `pending`, no `applied` (mix of `skipped` / `failed`) | `Completed` |
 | Otherwise | `Partial` |
 
-`completed_at` is stamped when the report leaves the review states
+A collection run closes its report through the same derivation, with two
+exceptions: a run that collected from no device is `Failed`, and an
+apply-mode run that produced no entries is `Applied`.
+
+`completed_at` is stamped when a run finishes, and again when the report leaves the review states
 (`Pending` and `Partial`) and lands on `Applied`, `Completed`, or `Failed`.
 It is left as it stands while the report sits in a review state, so a
 report that reopens into `Partial` after an un-skip keeps the completion
@@ -149,7 +160,7 @@ The payload is the report as the REST API serializes it:
 |---|---|
 | `id`, `url`, `display` | Identify the report; `url` is its API path, relative to your NetBox host. |
 | `collection_plan` | ID of the plan that produced the report. |
-| `status` | `pending` when entries await review; `applied` for a plan that is not detect-only. |
+| `status` | `pending` when entries await review; for a plan that is not detect-only, `applied`, or `partial` when some entries still await review. |
 | `summary` | Counts by action: `{"new": N, "changed": N, "confirmed": N, "stale": N}`. |
 | `error_message`, `created`, `completed_at` | As stored on the report. |
 

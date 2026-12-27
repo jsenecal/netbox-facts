@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import re
 from collections import Counter
 from collections.abc import Generator
@@ -19,6 +20,7 @@ from dcim.models.device_components import Interface, InventoryItem, ModuleBay
 from dcim.models.devices import Device
 from dcim.models.modules import Module, ModuleType
 from django.contrib.contenttypes.models import ContentType
+from django.db import transaction
 from django.db.models import CharField, Func
 from django.utils import timezone
 from extras.choices import JournalEntryKindChoices
@@ -35,6 +37,7 @@ from napalm.base.exceptions import (
     NapalmException,
 )
 from netbox.plugins.utils import get_plugin_config
+from rq.timeouts import BaseTimeoutException
 
 from netbox_facts.choices import (
     CollectionTypeChoices,
@@ -51,6 +54,7 @@ from netbox_facts.choices import (
 from netbox_facts.constants import AUTO_D_TAG_SLUG
 from netbox_facts.events import enqueue_report_ready
 from netbox_facts.exceptions import CollectionError
+from netbox_facts.helpers.applier import update_report_status
 from netbox_facts.helpers.change_hash import compute_change_hash
 from netbox_facts.helpers.napalm import (
     get_network_instances_by_interface,
@@ -102,6 +106,7 @@ try:
 except ImportError:
     HAS_NETBOX_ROUTING = False
 
+logger = logging.getLogger("netbox_facts")
 
 #: How much of a failure a finalized report keeps. The field itself is
 #: unbounded text; the cap is here so that a traceback-sized exception string
@@ -127,6 +132,7 @@ class DeviceSkipReasons:
     NO_IP = "no_ip"
     UNREACHABLE = "unreachable"
     AUTH_FAILED = "auth_failed"
+    ERROR = "error"
 
     LABELS = {
         NO_DRIVER: "no NAPALM driver from platform",
@@ -135,6 +141,7 @@ class DeviceSkipReasons:
         NO_IP: "no usable IP address",
         UNREACHABLE: "unreachable",
         AUTH_FAILED: "authentication failed",
+        ERROR: "unexpected error",
     }
 
     OUTCOMES = {
@@ -144,6 +151,7 @@ class DeviceSkipReasons:
         NO_IP: DeviceOutcomeChoices.OUTCOME_SKIPPED_NO_IP,
         UNREACHABLE: DeviceOutcomeChoices.OUTCOME_UNREACHABLE,
         AUTH_FAILED: DeviceOutcomeChoices.OUTCOME_AUTH_FAILED,
+        ERROR: DeviceOutcomeChoices.OUTCOME_ERROR,
     }
 
 
@@ -197,6 +205,7 @@ class NapalmCollector:
         self._device_outcomes: list[FactsReportDeviceOutcome] = []
         self._device_skip_reason: str | None = None
         self._device_skip_detail: str = ""
+        self._dial_started: float | None = None
         self._suppressed_changes = 0
         self._skip_memory = {}
         self._objects_in_grace = 0
@@ -984,6 +993,7 @@ class NapalmCollector:
                 stale_mod.delete()
                 self._mark_entry_applied(stale_entry, device)
 
+    @transaction.atomic
     def _collect_chassis_module(
         self,
         device,
@@ -1005,6 +1015,9 @@ class NapalmCollector:
         Returns True when the ModuleBay was resolved (even if the ModuleType
         was not), False when no ModuleBay could be found for the component.
         The caller uses this to decide whether the stale-module sweep is safe.
+
+        One transaction per component, so the Module and the entry saying it
+        was applied are written together or not at all.
         """
         # Resolve parent Module for sub-module bay lookups
         parent_module = None
@@ -1529,8 +1542,13 @@ class NapalmCollector:
                 ip.save()
                 self._mark_entry_applied(entry, ip)
 
+    @transaction.atomic
     def _record_ip_entry(self, device, nb_li, cidr, net, netbox_vrf):
-        """Record and optionally apply a single IP address entry."""
+        """Record and optionally apply a single IP address entry.
+
+        One transaction per address, so the prefix, the address and the
+        entry saying they were applied are written together or not at all.
+        """
         li_name = nb_li.name
         vrf_name = netbox_vrf.name if netbox_vrf else None
 
@@ -2466,34 +2484,36 @@ class NapalmCollector:
             FactsReportDeviceOutcome.objects.bulk_create(self._device_outcomes)
             self._device_outcomes = []
 
-    def _finalize_report(self, status, error_message=""):
+    def _finalize_report(self, status=None, error_message=""):
         """Close the report out on the status the run ended on.
 
-        Both ends of execute() finish a report the same way -- write what
+        Every end of execute() finishes a report the same way -- write what
         the run learned about its devices, recompute the entry counts,
-        stamp the completion -- and differ only in the status they land on
-        and what they have to say about it, so the shape lives here once.
+        stamp the completion -- and differs only in the status it lands on
+        and what it has to say about it, so the shape lives here once.
+        Without an explicit status the report's own entries decide it.
         """
         self._record_device_outcomes()
-        self._report.update_summary()
+        update_report_status(self._report)
         self._report.completed_at = timezone.now()
-        self._report.status = status
+        if status is not None:
+            self._report.status = status
         self._report.error_message = error_message[:REPORT_ERROR_LENGTH]
         self._report.save(update_fields=["completed_at", "status", "error_message"])
 
     def _collect_one_device(self, device, collect):
-        """Run one device's pass, returning the seconds it was dialed for.
+        """Run one device's pass.
 
-        None means the run never got as far as a connection, so there is no
-        dial time to report; by then the reason has been logged and tallied.
-        Everything the device itself answered with, or failed to, happens
-        inside the timed region.
+        A pass that never gets as far as a connection leaves _dial_started
+        unset, so there is no dial time to report; by then the reason has
+        been logged and tallied. Everything the device itself answered
+        with, or failed to, happens after it is set.
         """
         # Resolved before any network access, so a device this plan cannot
         # collect from costs no connection to discover.
         resolved = self._resolve_device_driver(device)
         if resolved is None:
-            return None
+            return
         driver_class, self._current_driver_name = resolved
 
         try:
@@ -2504,9 +2524,9 @@ class NapalmCollector:
         except ValueError:
             self._log_warning("Device has no usable IP address configured. Skipping.")
             self._skip_device(DeviceSkipReasons.NO_IP)
-            return None
+            return
 
-        started = monotonic()
+        self._dial_started = monotonic()
         connected = False
         auth_detail = ""
         connection_detail = ""
@@ -2533,7 +2553,34 @@ class NapalmCollector:
                 self._skip_device(DeviceSkipReasons.AUTH_FAILED, auth_detail)
             else:
                 self._skip_device(DeviceSkipReasons.UNREACHABLE, connection_detail)
-        return round(monotonic() - started, 3)
+
+    def _collect_isolated(self, device, collect):
+        """Run one device's pass so that its failure stays its own.
+
+        Returns the seconds the device was dialed for, or None when it never
+        was. An unexpected error -- a payload shape no collector foresaw, a
+        write NetBox refused, a driver exception NAPALM does not translate --
+        says nothing about the devices still to come, so it becomes this
+        device's outcome and the run moves on. The traceback goes to the
+        application log, because the same path also catches plain defects.
+
+        The job timeout is the exception to that: it speaks for the whole
+        run and is raised only once, so swallowing it would leave the
+        remaining devices with no limit at all.
+        """
+        self._dial_started = None
+        try:
+            self._collect_one_device(device, collect)
+        except BaseTimeoutException:
+            raise
+        except Exception as exc:
+            detail = f"{type(exc).__name__}: {exc}"
+            logger.exception("Collection from device %s failed unexpectedly", device)
+            self._log_failure(f"Collection failed unexpectedly: {detail}")
+            self._skip_device(DeviceSkipReasons.ERROR, detail)
+        if self._dial_started is None:
+            return None
+        return round(monotonic() - self._dial_started, 3)
 
     def execute(self):
         """Execute the collection job."""
@@ -2572,7 +2619,7 @@ class NapalmCollector:
                 # rather than by the entry recorder: an entry may name a
                 # device other than the one being collected from.
                 entries_before = self._report.entries.count()
-                duration = self._collect_one_device(device, collect)
+                duration = self._collect_isolated(device, collect)
                 self._device_outcomes.append(
                     self._build_device_outcome(
                         device,
@@ -2583,26 +2630,32 @@ class NapalmCollector:
 
             self._log_run_summary()
         except Exception as exc:
-            # Safety net: fail the report on unhandled exceptions. The devices
-            # already accounted for are still written: a run that died on its
+            # Safety net for what is not one device's failure: the job
+            # timeout, or a database that stopped answering. The devices
+            # already accounted for are still written: a run that ended on its
             # fortieth device should not lose what the first thirty-nine said.
             self._finalize_report(ReportStatusChoices.STATUS_FAILED, str(exc))
             raise
         else:
             if self._device_count and not self._collected_count():
-                # Every device the run attempted was skipped or failed, so
-                # the report holds nothing to review. Saying so is the whole
-                # point: a report that sits Pending with no entries reads as
+                # No device the run attempted was collected to the end. Saying
+                # so is the whole point: a report that sits Pending with no entries reads as
                 # a clean run, and a plan that reaches none of its scope
                 # would stay invisible until someone read the job log.
                 self._finalize_report(
                     ReportStatusChoices.STATUS_FAILED,
                     self._nothing_collected_message(),
                 )
+            elif self._should_apply() and not self._report.entries.exists():
+                # A run that writes as it goes and found nothing to write
+                # leaves nothing to review; the entries alone would call
+                # the empty report Pending.
+                self._finalize_report(ReportStatusChoices.STATUS_APPLIED)
             else:
-                self._finalize_report(
-                    ReportStatusChoices.STATUS_APPLIED if self._should_apply() else ReportStatusChoices.STATUS_PENDING
-                )
+                # The mode does not decide this: a direct-apply run leaves
+                # some entries pending on purpose, a missing VRF for one,
+                # and those still need a reviewer.
+                self._finalize_report()
             # Announce the finished report once, after its counts and final
             # status are persisted, so event rules see what a reviewer would.
             enqueue_report_ready(self._report)
