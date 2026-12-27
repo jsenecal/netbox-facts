@@ -1,19 +1,25 @@
 """Regression tests for the interfaces collector and its helpers."""
 
 import re
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from dcim.models.device_components import Interface
-from django.test import TestCase
+from dcim.models.devices import Device, VirtualChassis
+from django.test import TestCase, override_settings
+from ipam.choices import IPAddressRoleChoices
+from ipam.models.fhrp import FHRPGroup
 from ipam.models.ip import IPAddress, Prefix
 from ipam.models.vrfs import VRF
 from napalm.base.exceptions import ConnectionException
 
-from netbox_facts.choices import CollectionTypeChoices, EntryActionChoices
+from netbox_facts.choices import CollectionTypeChoices, EntryActionChoices, EntryKindChoices
 from netbox_facts.constants import AUTO_D_TAG
 from netbox_facts.helpers.applier import apply_entries
-from netbox_facts.helpers.netbox import resolve_napalm_network_instances
-from netbox_facts.models import FactsReport, FactsReportEntry
+from netbox_facts.helpers.change_hash import compute_change_hash
+from netbox_facts.helpers.current_state import snapshot_entry
+from netbox_facts.helpers.interface_ips import assign_interface_ip, plan_interface_ip
+from netbox_facts.helpers.netbox import get_or_create_interface, resolve_napalm_network_instances
+from netbox_facts.models import CollectionPlan, FactsReport, FactsReportEntry
 from netbox_facts.models.mac import MACAddress
 from netbox_facts.tests.test_helpers import CollectorTestMixin
 
@@ -25,6 +31,38 @@ class InterfacesRegressionTestMixin(CollectorTestMixin):
         collector = super()._make_collector(plan)
         collector._interfaces_re = re.compile(r".*")
         return collector
+
+    def _collect(self, device, ifaces, ifaces_ip=None, *, detect_only=False, pattern=r".*"):
+        """Run the collector once against a device; return the run's report.
+
+        ifaces maps an interface name to what differs from a plain port.
+        """
+        plan = self._create_plan(
+            collector_type=CollectionTypeChoices.TYPE_INTERFACES,
+            name=f"Plan-{CollectionPlan.objects.count()}",
+            detect_only=detect_only,
+        )
+        report = FactsReport.objects.create(collection_plan=plan)
+        collector = self._make_collector(plan)
+        collector._interfaces_re = re.compile(pattern)
+        collector._current_device = device
+        collector._report = report
+
+        port = {
+            "is_up": True,
+            "is_enabled": True,
+            "description": "",
+            "last_flapped": -1.0,
+            "speed": 1000.0,
+            "mtu": 1500,
+            "mac_address": "",
+        }
+        driver = MagicMock()
+        driver.get_interfaces.return_value = {name: port | data for name, data in ifaces.items()}
+        driver.get_interfaces_ip.return_value = ifaces_ip or {}
+        driver.get_network_instances.return_value = {}
+        collector.interfaces(driver)
+        return report
 
 
 class JunosAbbreviatedDestinationTest(InterfacesRegressionTestMixin, TestCase):
@@ -480,3 +518,456 @@ class GenericPathVrfResolutionTest(InterfacesRegressionTestMixin, TestCase):
 
         self.assertNotIn("netbox_vrf", result["DUPVRF2"])
         self.assertTrue(result["DUPVRF2"].get("netbox_vrf_duplicate"))
+
+
+class GenericPathInterfaceFilterTest(InterfacesRegressionTestMixin, TestCase):
+    """The generic IP path honors the configured interface regex."""
+
+    def test_excluded_interface_is_not_collected(self):
+        """Regression test for issue #72: an interface the regex excludes
+        must gain neither an Interface row nor its addresses."""
+        device = self._create_device("generic-regex-dev")
+
+        self._collect(
+            device,
+            {"Ethernet1": {}, "Management1": {}},
+            {
+                "Ethernet1": {"ipv4": {"10.72.0.1": {"prefix_length": 24}}},
+                "Management1": {"ipv4": {"10.72.1.1": {"prefix_length": 24}}},
+            },
+            pattern=r"Ethernet.*",
+        )
+
+        self.assertEqual(list(device.interfaces.values_list("name", flat=True)), ["Ethernet1"])
+        self.assertEqual([str(ip) for ip in IPAddress.objects.all()], ["10.72.0.1/24"])
+
+
+class LinkLocalAddressTest(InterfacesRegressionTestMixin, TestCase):
+    """IPv6 link-local addresses stay out of IPAM, whatever path finds them."""
+
+    def test_generic_path_skips_ipv6_link_local(self):
+        """Regression test for issue #77: IOS reports link-locals as /10,
+        which must create neither the address nor an fe80::/10 prefix."""
+        device = self._create_device("ll-generic-dev")
+
+        self._collect(
+            device,
+            {"Ethernet1": {}},
+            {
+                "Ethernet1": {
+                    "ipv4": {"169.254.10.1": {"prefix_length": 30}},
+                    "ipv6": {"fe80::1": {"prefix_length": 10}, "2001:db8:77::1": {"prefix_length": 64}},
+                },
+            },
+        )
+
+        self.assertCountEqual([str(ip) for ip in IPAddress.objects.all()], ["169.254.10.1/30", "2001:db8:77::1/64"])
+        self.assertCountEqual([str(p) for p in Prefix.objects.all()], ["169.254.10.0/30", "2001:db8:77::/64"])
+
+    def test_logical_path_skips_ipv6_link_local(self):
+        """Regression test for issue #77: the Junos path must not file every
+        unit's link-local under one shared fe80::/64 prefix."""
+        device = self._create_device("ll-logical-dev")
+        addresses = {
+            "2001:db8:78::/64": {"local": "2001:db8:78::1", "preferred": True},
+            "fe80::/64": {"local": "fe80::2", "preferred": True},
+        }
+
+        self._collect(
+            device,
+            {"ge-0/0/0": {"logical_interfaces": {"ge-0/0/0.0": {"families": {"inet6": {"addresses": addresses}}}}}},
+        )
+
+        self.assertEqual([str(ip) for ip in IPAddress.objects.all()], ["2001:db8:78::1/64"])
+        self.assertEqual([str(p) for p in Prefix.objects.all()], ["2001:db8:78::/64"])
+
+    def test_recorded_link_local_is_not_flagged_stale(self):
+        """Regression test for issue #77: an fe80 record from an earlier run
+        is no longer looked for, so its absence must prove nothing."""
+        device = self._create_device("ll-stale-dev")
+        iface = Interface.objects.create(device=device, name="Ethernet1", type="1000base-t")
+        link_local = IPAddress.objects.create(address="fe80::1/10", assigned_object=iface)
+        link_local.tags.add(AUTO_D_TAG)
+
+        report = self._collect(device, {"Ethernet1": {}}, {"Ethernet1": {"ipv6": {"fe80::1": {"prefix_length": 10}}}})
+
+        link_local.refresh_from_db()
+        self.assertEqual(link_local.assigned_object, iface)
+        self.assertFalse(report.entries.filter(action=EntryActionChoices.ACTION_STALE).exists())
+
+
+class InterfaceCreationParityTest(InterfacesRegressionTestMixin, TestCase):
+    """An interface gets the same attributes whoever ends up creating it."""
+
+    PORT = {"description": "to core", "is_enabled": False, "mtu": 9000}
+
+    def _assert_port_attributes(self, device, *names):
+        for name in names:
+            with self.subTest(interface=name):
+                iface = Interface.objects.get(device=device, name=name)
+                self.assertEqual((iface.description, iface.enabled, iface.mtu), ("to core", False, 9000))
+
+    def test_applied_interfaces_keep_reported_attributes(self):
+        """Regression test for issue #73: applying a detect-only report must
+        create a shut-down port as disabled, with its MTU and description."""
+        device = self._create_device("parity-apply-dev")
+        Interface.objects.create(device=device, name="ge-0/0/1", type="1000base-t")
+        unit = {**self.PORT, "families": {}}
+        report = self._collect(
+            device,
+            {
+                "ge-0/0/0": {**self.PORT, "mac_address": "AA:BB:CC:DD:73:01"},
+                "ge-0/0/1": {"logical_interfaces": {"ge-0/0/1.0": unit}},
+                "ae0": {**self.PORT, "logical_interfaces": {"ae0.0": unit}},
+            },
+            detect_only=True,
+        )
+
+        _, failed = apply_entries(report, list(report.entries.values_list("pk", flat=True)))
+
+        self.assertEqual(failed, 0)
+        self._assert_port_attributes(device, "ge-0/0/0", "ge-0/0/1.0", "ae0")
+
+    def test_lag_parent_created_from_its_own_entry(self):
+        """Regression test for issue #73: a LAG entry applied before the one
+        reporting its bundle must not create a bundle without attributes."""
+        device = self._create_device("parity-lag-dev")
+        Interface.objects.create(device=device, name="ge-0/0/0", type="1000base-t")
+        member = {"families": {"aenet": {"ae_bundle": "ae0.0"}}}
+        report = self._collect(
+            device,
+            {
+                "ge-0/0/0": {"logical_interfaces": {"ge-0/0/0.0": member}},
+                "ae0": {**self.PORT, "mac_address": "AA:BB:CC:DD:73:02"},
+            },
+            detect_only=True,
+        )
+
+        apply_entries(report, [report.entries.get(entry_kind=EntryKindChoices.KIND_LAG).pk])
+
+        self._assert_port_attributes(device, "ae0")
+
+    def test_generic_ip_path_keeps_reported_attributes(self):
+        """Regression test for issue #73: an interface first created by the
+        generic IP path (a loopback without a MAC) is no less described."""
+        device = self._create_device("parity-generic-dev")
+
+        self._collect(
+            device,
+            {"Loopback0": self.PORT},
+            {"Loopback0": {"ipv4": {"10.73.0.1": {"prefix_length": 32}}}},
+        )
+
+        self._assert_port_attributes(device, "Loopback0")
+
+    def test_attributes_netbox_cannot_store_do_not_block_creation(self):
+        """A description longer than NetBox's field is cut, and a negative MTU
+        dropped, instead of the database rejecting the interface."""
+        device = self._create_device("parity-limits-dev")
+
+        iface, created = get_or_create_interface(device, "ge-0/0/0", {"description": "x" * 300, "mtu": -1})
+
+        self.assertTrue(created)
+        self.assertEqual(iface.description, "x" * 200)
+        self.assertIsNone(iface.mtu)
+
+    def test_description_does_not_change_a_skipped_change(self):
+        """A missing interface a reviewer skipped stays skipped when somebody
+        edits its description on the device."""
+        values = {"interface": "ge-0/0/0", "mac_address": ""}
+
+        self.assertEqual(
+            compute_change_hash(EntryKindChoices.KIND_INTERFACE, "Interface ge-0/0/0", values),
+            compute_change_hash(
+                EntryKindChoices.KIND_INTERFACE, "Interface ge-0/0/0", {**values, "description": "to core"}
+            ),
+        )
+
+
+class SharedAddressTest(InterfacesRegressionTestMixin, TestCase):
+    """An address another device holds is never taken away from it."""
+
+    ADDRESS = "10.76.0.1/32"
+
+    def _port(self, device_name, name="lo0", **device_kwargs):
+        device = self._create_device(device_name, **device_kwargs)
+        return Interface.objects.create(device=device, name=name, type="virtual")
+
+    def _hold(self, iface, tagged=True, **kwargs):
+        nb_ip = IPAddress.objects.create(address=self.ADDRESS, assigned_object=iface, **kwargs)
+        if tagged:
+            nb_ip.tags.add(AUTO_D_TAG)
+        return nb_ip
+
+    def _collect_address(self, iface, **kwargs):
+        """Collect a device reporting the address on one interface; return its entry."""
+        address, length = self.ADDRESS.split("/")
+        report = self._collect(
+            iface.device,
+            {iface.name: {}},
+            {iface.name: {"ipv4": {address: {"prefix_length": int(length)}}}},
+            **kwargs,
+        )
+        return report.entries.get(entry_kind=EntryKindChoices.KIND_IP_ADDRESS)
+
+    def _assert_conflict(self, entry, nb_ip, holder):
+        """The entry waits as a conflict and the address has not moved."""
+        nb_ip.refresh_from_db()
+        self.assertEqual(nb_ip.assigned_object, holder)
+        self.assertEqual(IPAddress.objects.count(), 1)
+        self.assertEqual((entry.action, entry.status), ("changed", "pending"))
+
+    @override_settings(ENFORCE_GLOBAL_UNIQUE=True)
+    def test_unique_address_on_two_devices_is_a_conflict(self):
+        """Regression test for issue #76: where NetBox allows one record per
+        address, the second device records a conflict naming the holder."""
+        holder, other = self._port("shared-a"), self._port("shared-b")
+        nb_ip = self._hold(holder)
+
+        entry = self._collect_address(other)
+
+        self._assert_conflict(entry, nb_ip, holder)
+        self.assertEqual(entry.current_values["assigned_object"], "lo0 on shared-a")
+
+    @override_settings(ENFORCE_GLOBAL_UNIQUE=True)
+    def test_applying_a_conflict_fails_with_the_reason(self):
+        """Regression test for issue #76: applying a reviewed report must not
+        take the address either, and must tell the reviewer why."""
+        holder, other = self._port("shared-a"), self._port("shared-b")
+        nb_ip = self._hold(holder)
+        entry = self._collect_address(other, detect_only=True)
+
+        apply_entries(entry.report, [entry.pk])
+
+        entry.refresh_from_db()
+        nb_ip.refresh_from_db()
+        self.assertEqual(nb_ip.assigned_object, holder)
+        self.assertEqual(entry.status, "failed")
+        self.assertIn("lo0 on shared-a", entry.error_message)
+
+    @override_settings(ENFORCE_GLOBAL_UNIQUE=False)
+    def test_address_coexists_where_duplicates_are_allowed(self):
+        """Regression test for issue #76: each device gets its own record,
+        and later runs of either device confirm it."""
+        holder, other = self._port("shared-a"), self._port("shared-b")
+        self._hold(holder)
+
+        self.assertEqual(self._collect_address(other).action, "new")
+
+        self.assertCountEqual([ip.assigned_object for ip in IPAddress.objects.all()], [holder, other])
+        for iface in (holder, other):
+            self.assertEqual(self._collect_address(iface).action, "confirmed")
+        self.assertEqual(IPAddress.objects.count(), 2)
+
+    @override_settings(ENFORCE_GLOBAL_UNIQUE=True)
+    def test_shared_role_coexists_under_enforced_uniqueness(self):
+        """Regression test for issue #76: an anycast address is exempt from
+        uniqueness as long as every record carries such a role."""
+        holder, other = self._port("shared-a"), self._port("shared-b")
+        self._hold(holder, tagged=False, role=IPAddressRoleChoices.ROLE_ANYCAST)
+
+        self._collect_address(other)
+
+        created = IPAddress.objects.get(assigned_object_id=other.pk)
+        self.assertEqual(created.role, IPAddressRoleChoices.ROLE_ANYCAST)
+        created.full_clean()
+
+    def test_address_of_a_redundancy_group_is_confirmed(self):
+        """A virtual address documented on its FHRP group stays there."""
+        port = self._port("shared-a")
+        group = FHRPGroup.objects.create(protocol="vrrp3", group_id=1)
+        nb_ip = self._hold(group)
+
+        self.assertEqual(self._collect_address(port).action, "confirmed")
+
+        nb_ip.refresh_from_db()
+        self.assertEqual(nb_ip.assigned_object, group)
+        self.assertEqual(IPAddress.objects.count(), 1)
+
+    def test_primary_address_moves_within_its_device(self):
+        """A device's own primary address follows it from port to port."""
+        old = self._port("shared-a")
+        new = Interface.objects.create(device=old.device, name="lo1", type="virtual")
+        nb_ip = self._hold(old)
+        Device.objects.filter(pk=old.device_id).update(primary_ip4=nb_ip)
+
+        self.assertEqual(self._collect_address(new).action, "changed")
+
+        nb_ip.refresh_from_db()
+        self.assertEqual(nb_ip.assigned_object, new)
+
+    def test_primary_address_does_not_change_chassis_member(self):
+        """Regression test for issue #76: NetBox forbids moving a primary
+        address to another device, virtual chassis members included."""
+        chassis = VirtualChassis.objects.create(name="shared-vc")
+        master = self._port("shared-a", virtual_chassis=chassis, vc_position=1)
+        member = self._port("shared-b", name="lo1", virtual_chassis=chassis, vc_position=2)
+        VirtualChassis.objects.filter(pk=chassis.pk).update(master=master.device)
+        nb_ip = self._hold(member)
+        Device.objects.filter(pk=member.device_id).update(primary_ip4=nb_ip)
+
+        entry = self._collect_address(Interface.objects.get(pk=master.pk))
+
+        self._assert_conflict(entry, nb_ip, member)
+
+    def test_unassigned_management_address_of_another_device_is_kept(self):
+        """Regression test for issue #76: an address no interface holds can
+        still be the out-of-band address of another device."""
+        owner, other = self._port("shared-a"), self._port("shared-b")
+        nb_ip = self._hold(None)
+        Device.objects.filter(pk=owner.device_id).update(oob_ip=nb_ip)
+
+        entry = self._collect_address(other)
+
+        self._assert_conflict(entry, nb_ip, None)
+
+    def test_ambiguous_duplicates_are_left_for_cleanup(self):
+        """Two unassigned records of one address give no reason to pick one."""
+        port = self._port("shared-a")
+        records = [self._hold(None), self._hold(None)]
+
+        self.assertEqual(self._collect_address(port).status, "pending")
+
+        for nb_ip in records:
+            nb_ip.refresh_from_db()
+            self.assertIsNone(nb_ip.assigned_object)
+
+    def test_stale_entry_detaches_only_its_own_device(self):
+        """Regression test for issue #76: with one record per device, applying
+        a stale entry must leave the other device's record assigned."""
+        holder, other = self._port("shared-a"), self._port("shared-b")
+        kept, stale = self._hold(holder), self._hold(other)
+        report = self._collect(other.device, {"lo0": {}}, detect_only=True)
+
+        entry = report.entries.get(action=EntryActionChoices.ACTION_STALE)
+        self.assertEqual(snapshot_entry(entry).instance, stale)
+
+        _, failed = apply_entries(report, [entry.pk])
+
+        self.assertEqual(failed, 0)
+        kept.refresh_from_db()
+        stale.refresh_from_db()
+        self.assertEqual((kept.assigned_object, stale.assigned_object), (holder, None))
+
+    @override_settings(ENFORCE_GLOBAL_UNIQUE=False)
+    def test_rediff_settles_a_stale_entry_whose_record_is_gone(self):
+        """Regression test for issue #76: another device's record of the
+        address says nothing about a removal from this one."""
+        holder, other = self._port("shared-a"), self._port("shared-b")
+        self._hold(holder)
+        stale = self._hold(other)
+        report = self._collect(other.device, {"lo0": {}}, detect_only=True)
+        entry = report.entries.get(action=EntryActionChoices.ACTION_STALE)
+        stale.delete()
+
+        state = snapshot_entry(entry)
+
+        self.assertIsNone(state.instance)
+        self.assertTrue(state.resolved)
+
+    @override_settings(ENFORCE_GLOBAL_UNIQUE=False)
+    def test_rediff_reads_the_record_of_its_own_device(self):
+        """Regression test for issue #76: a rediff must recognize the record
+        on the entry's interface although another device holds one too."""
+        holder, other = self._port("shared-a"), self._port("shared-b")
+        self._hold(holder)
+        entry = self._collect_address(other, detect_only=True)
+        own = self._hold(other)
+
+        state = snapshot_entry(entry)
+
+        self.assertEqual((state.instance, state.resolved), (own, True))
+
+
+class InterfaceMacOwnershipTest(InterfacesRegressionTestMixin, TestCase):
+    """A MAC entry tells whether the interface already holds the MAC."""
+
+    MAC = "AA:BB:CC:DD:74:01"
+
+    def setUp(self):
+        self.device = self._create_device("mac-owner-dev")
+        self.ports = [
+            Interface.objects.create(device=self.device, name=f"Ethernet{index}", type="1000base-t")
+            for index in range(1, 4)
+        ]
+
+    def _collect_macs(self, *names, **kwargs):
+        """Collect a device whose named ports report the MAC; return the entries."""
+        report = self._collect(self.device, {name: {"mac_address": self.MAC} for name in names}, **kwargs)
+        return list(report.entries.filter(entry_kind=EntryKindChoices.KIND_INTERFACE_MAC))
+
+    def _holder(self):
+        return MACAddress.objects.get(mac_address=self.MAC).device_interface
+
+    def test_mac_of_another_device_is_reported_as_changed(self):
+        """Regression test for issue #74: a MAC moving between interfaces is a
+        change that names the previous holder, not a confirmation."""
+        other = Interface.objects.create(device=self._create_device("mac-old-dev"), name="Ethernet9", type="other")
+        MACAddress.objects.create(mac_address=self.MAC, device_interface=other)
+
+        (entry,) = self._collect_macs("Ethernet1")
+
+        self.assertEqual(entry.action, EntryActionChoices.ACTION_CHANGED)
+        self.assertEqual(entry.current_values, {"device_interface": "Ethernet9 on mac-old-dev"})
+        self.assertEqual(self._holder(), self.ports[0])
+
+    def test_unclaimed_mac_is_new_to_the_interface(self):
+        """Regression test for issue #74: a MAC known from an ARP table alone
+        does not confirm that the interface holds it."""
+        MACAddress.objects.create(mac_address=self.MAC)
+
+        self.assertEqual([entry.action for entry in self._collect_macs("Ethernet1")], ["new"])
+        self.assertEqual([entry.action for entry in self._collect_macs("Ethernet1")], ["confirmed"])
+
+    def test_shared_mac_settles_on_one_interface(self):
+        """Regression test for issue #74: ports sharing one system MAC must
+        not take it from each other and report a change on every run."""
+        names = [port.name for port in self.ports]
+
+        self.assertEqual([entry.action for entry in self._collect_macs(*names)], ["new", "confirmed", "confirmed"])
+        self.assertEqual(self._holder(), self.ports[0])
+
+        entries = self._collect_macs(*reversed(names))
+        self.assertEqual({entry.action for entry in entries}, {"confirmed"})
+        self.assertEqual(self._holder(), self.ports[0])
+
+    def test_applying_shared_mac_entries_keeps_the_first_holder(self):
+        """Regression test for issue #74: only an entry that showed the
+        reviewer the previous holder may take the MAC from it."""
+        names = [port.name for port in self.ports]
+        entries = self._collect_macs(*names, detect_only=True)
+        report = entries[0].report
+
+        _, failed = apply_entries(report, [entry.pk for entry in entries])
+
+        self.assertEqual((failed, self._holder()), (0, self.ports[0]))
+
+    def test_applying_a_move_takes_the_mac(self):
+        """An approved move is carried out, and a rediff then agrees."""
+        MACAddress.objects.create(mac_address=self.MAC, device_interface=self.ports[2])
+        (entry,) = self._collect_macs("Ethernet1", detect_only=True)
+        self.assertEqual(snapshot_entry(entry).values["device_interface"], "Ethernet3")
+
+        apply_entries(entry.report, [entry.pk])
+
+        self.assertEqual(self._holder(), self.ports[0])
+        self.assertTrue(snapshot_entry(entry).resolved)
+
+
+class CreatedObjectAtomicityTest(InterfacesRegressionTestMixin, TestCase):
+    """An object that cannot be tagged would pass for one an operator made."""
+
+    def test_an_untaggable_object_is_not_left_behind(self):
+        device = self._create_device("untaggable-dev")
+        port = Interface.objects.create(device=device, name="lo0", type="virtual")
+        plan = plan_interface_ip(device, port, "192.0.2.1/32", None)
+
+        with patch("netbox_facts.helpers.netbox.get_discovery_tag", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                get_or_create_interface(device, "lo1")
+        with patch("netbox_facts.helpers.interface_ips.get_discovery_tag", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                assign_interface_ip(plan, port, "192.0.2.1/32", None, "")
+
+        self.assertFalse(Interface.objects.filter(device=device, name="lo1").exists())
+        self.assertFalse(IPAddress.objects.exists())

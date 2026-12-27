@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import re
 from collections import Counter
 from collections.abc import Generator
@@ -19,6 +20,7 @@ from dcim.models.device_components import Interface, InventoryItem, ModuleBay
 from dcim.models.devices import Device
 from dcim.models.modules import Module, ModuleType
 from django.contrib.contenttypes.models import ContentType
+from django.db import transaction
 from django.db.models import CharField, Func
 from django.utils import timezone
 from extras.choices import JournalEntryKindChoices
@@ -34,7 +36,9 @@ from napalm.base.exceptions import (
     ModuleImportError,
     NapalmException,
 )
+from netaddr import EUI, AddrFormatError
 from netbox.plugins.utils import get_plugin_config
+from rq.timeouts import BaseTimeoutException
 
 from netbox_facts.choices import (
     CollectionTypeChoices,
@@ -51,8 +55,10 @@ from netbox_facts.choices import (
 from netbox_facts.constants import AUTO_D_TAG_SLUG
 from netbox_facts.events import enqueue_report_ready
 from netbox_facts.exceptions import CollectionError
+from netbox_facts.helpers.applier import update_report_status
 from netbox_facts.helpers.change_hash import compute_change_hash
 from netbox_facts.helpers.current_state import mac_sighting_values, mac_sightings
+from netbox_facts.helpers.interface_ips import assign_interface_ip, assignment_label, plan_interface_ip
 from netbox_facts.helpers.napalm import (
     get_network_instances_by_interface,
     parse_network_instances,
@@ -60,16 +66,17 @@ from netbox_facts.helpers.napalm import (
     strip_napalm_credentials,
 )
 from netbox_facts.helpers.netbox import (
+    INTERFACE_ATTRIBUTES,
     claim_device_interface,
     connected_prefix_length,
     create_module,
-    detect_interface_type,
     duplicate_object_warning,
     find_host_ip,
     get_absolute_url_markdown,
     get_connection_ips,
     get_discovery_tag,
     get_or_create_host_ip,
+    get_or_create_interface,
     get_or_create_ip,
     get_or_create_mac,
     resolve_device_by_name,
@@ -103,6 +110,7 @@ try:
 except ImportError:
     HAS_NETBOX_ROUTING = False
 
+logger = logging.getLogger("netbox_facts")
 
 #: How much of a failure a finalized report keeps. The field itself is
 #: unbounded text; the cap is here so that a traceback-sized exception string
@@ -128,6 +136,7 @@ class DeviceSkipReasons:
     NO_IP = "no_ip"
     UNREACHABLE = "unreachable"
     AUTH_FAILED = "auth_failed"
+    ERROR = "error"
 
     LABELS = {
         NO_DRIVER: "no NAPALM driver from platform",
@@ -136,6 +145,7 @@ class DeviceSkipReasons:
         NO_IP: "no usable IP address",
         UNREACHABLE: "unreachable",
         AUTH_FAILED: "authentication failed",
+        ERROR: "unexpected error",
     }
 
     OUTCOMES = {
@@ -145,6 +155,7 @@ class DeviceSkipReasons:
         NO_IP: DeviceOutcomeChoices.OUTCOME_SKIPPED_NO_IP,
         UNREACHABLE: DeviceOutcomeChoices.OUTCOME_UNREACHABLE,
         AUTH_FAILED: DeviceOutcomeChoices.OUTCOME_AUTH_FAILED,
+        ERROR: DeviceOutcomeChoices.OUTCOME_ERROR,
     }
 
 
@@ -198,6 +209,7 @@ class NapalmCollector:
         self._device_outcomes: list[FactsReportDeviceOutcome] = []
         self._device_skip_reason: str | None = None
         self._device_skip_detail: str = ""
+        self._dial_started: float | None = None
         self._suppressed_changes = 0
         self._skip_memory = {}
         self._objects_in_grace = 0
@@ -985,6 +997,7 @@ class NapalmCollector:
                 stale_mod.delete()
                 self._mark_entry_applied(stale_entry, device)
 
+    @transaction.atomic
     def _collect_chassis_module(
         self,
         device,
@@ -1006,6 +1019,9 @@ class NapalmCollector:
         Returns True when the ModuleBay was resolved (even if the ModuleType
         was not), False when no ModuleBay could be found for the component.
         The caller uses this to decide whether the stale-module sweep is safe.
+
+        One transaction per component, so the Module and the entry saying it
+        was applied are written together or not at all.
         """
         # Resolve parent Module for sub-module bay lookups
         parent_module = None
@@ -1128,56 +1144,49 @@ class NapalmCollector:
             return dest
         return ".".join(octets + ["0"] * (4 - len(octets))) + "/" + prefix_len
 
+    @staticmethod
+    def _is_ipv6_link_local(cidr):
+        """True for an fe80::/10 address, which means nothing beyond its link.
+
+        IPv4 link-local addresses are left alone: 169.254/16 is commonly
+        configured on purpose, for tunnels and cloud interconnects.
+        """
+        address = ipaddress.ip_interface(cidr)
+        return address.version == 6 and address.is_link_local
+
     def _get_or_create_interface(self, device, name, iface_data=None):
         """Look up an interface on a device, creating it if missing.
-
-        Uses detect_interface_type() to infer the type and optionally
-        populates description/enabled/mtu from iface_data.
-        Sub-interfaces (containing '.') get their parent set to the physical interface.
 
         In detect-only mode nothing is created: a missing interface
         returns None so the caller can record a pending entry instead.
         """
-        try:
-            return device.vc_interfaces().get(name=name)
-        except Interface.DoesNotExist:
-            if not self._should_apply():
+        if not self._should_apply():
+            try:
+                return device.vc_interfaces().get(name=name)
+            except Interface.DoesNotExist:
                 return None
-            iface_type = detect_interface_type(name)
-            kwargs = {"device": device, "name": name, "type": iface_type}
-            if "." in name:
-                parent_name = name.rsplit(".", 1)[0]
-                try:
-                    kwargs["parent"] = device.vc_interfaces().get(name=parent_name)
-                except Interface.DoesNotExist:
-                    pass
-            if iface_data:
-                if iface_data.get("description"):
-                    kwargs["description"] = iface_data["description"]
-                if iface_data.get("is_enabled") is not None:
-                    kwargs["enabled"] = iface_data["is_enabled"]
-                if iface_data.get("mtu"):
-                    kwargs["mtu"] = iface_data["mtu"]
-            nb_iface = Interface.objects.create(**kwargs)
-            nb_iface.tags.add(get_discovery_tag())
-            self._log_success(f"Auto-created interface `{name}` (type={iface_type}) on {device}.")
-            return nb_iface
+        nb_iface, created = get_or_create_interface(device, name, iface_data)
+        if created:
+            self._log_success(f"Auto-created interface `{name}` (type={nb_iface.type}) on {device}.")
+        return nb_iface
 
-    def _record_missing_interface(self, device, name, detected_values=None):
+    def _record_missing_interface(self, device, name, iface_data, detected_values=None):
         """Record a pending NEW entry for an interface absent from NetBox.
 
         Used in detect-only mode, where interfaces are never created; the
-        applier creates the interface when the entry is applied. Each
-        interface is recorded at most once per device run.
+        applier creates the interface when the entry is applied, from the
+        attributes stored here. Each interface is recorded at most once per
+        device run.
         """
         if name in self._missing_ifaces:
             return
         self._missing_ifaces.add(name)
+        attributes = {key: iface_data[key] for key in INTERFACE_ATTRIBUTES if key in iface_data}
         self._record_entry(
             action=EntryActionChoices.ACTION_NEW,
             collector_type=self._collector_type,
             device=device,
-            detected_values=detected_values or {"interface": name},
+            detected_values={**(detected_values or {"interface": name}), **attributes},
             entry_kind=EntryKindChoices.KIND_INTERFACE,
             object_repr=self._entry_label(EntryKindChoices.KIND_INTERFACE, name),
         )
@@ -1242,7 +1251,7 @@ class NapalmCollector:
                 }
                 nb_iface = self._get_or_create_interface(device, iface_name, iface_data)
                 if nb_iface is None:
-                    self._record_missing_interface(device, iface_name, detected)
+                    self._record_missing_interface(device, iface_name, iface_data, detected)
                     continue
                 self._record_entry(
                     action=EntryActionChoices.ACTION_CONFIRMED,
@@ -1266,7 +1275,7 @@ class NapalmCollector:
 
             nb_iface = self._get_or_create_interface(device, iface_name, iface_data)
             if nb_iface is None:
-                self._record_missing_interface(device, iface_name, detected)
+                self._record_missing_interface(device, iface_name, iface_data, detected)
                 continue
 
             # Validate MAC address format before querying
@@ -1276,7 +1285,13 @@ class NapalmCollector:
                 self._log_warning(f"Invalid MAC address `{mac_addr}` on interface `{iface_name}`. Skipping.")
                 continue
 
-            action = EntryActionChoices.ACTION_CONFIRMED if existing_mac else EntryActionChoices.ACTION_NEW
+            holder = existing_mac.device_interface if existing_mac else None
+            if holder is None:
+                action = EntryActionChoices.ACTION_NEW
+            elif holder == nb_iface or self._still_reports_mac(device, holder, existing_mac, ifaces):
+                action = EntryActionChoices.ACTION_CONFIRMED
+            else:
+                action = EntryActionChoices.ACTION_CHANGED
 
             # The label leads with whichever object the entry points at: the
             # MAC once NetBox knows it, the interface carrying it otherwise.
@@ -1288,6 +1303,7 @@ class NapalmCollector:
                 collector_type=self._collector_type,
                 device=device,
                 detected_values=detected,
+                current_values={"device_interface": assignment_label(holder, device)} if existing_mac else None,
                 object_instance=subject,
                 entry_kind=EntryKindChoices.KIND_INTERFACE_MAC,
                 object_repr=f"{self._entry_label(subject_kind, subject)} MAC {mac_addr}",
@@ -1306,7 +1322,8 @@ class NapalmCollector:
                 if created:
                     self._log_success(f"Created MAC address {get_absolute_url_markdown(netbox_mac, bold=True)}.")
 
-                claim_device_interface(netbox_mac, nb_iface)
+                if action != EntryActionChoices.ACTION_CONFIRMED:
+                    claim_device_interface(netbox_mac, nb_iface)
                 netbox_mac.discovery_method = CollectionTypeChoices.TYPE_INTERFACES
                 netbox_mac.last_seen = self._now
                 netbox_mac.save()
@@ -1322,13 +1339,29 @@ class NapalmCollector:
             self._interfaces_logical(device, ifaces)
             ip_collection_complete = True
         else:
-            ip_collection_complete = self._interfaces_ip_generic(device, driver)
+            ip_collection_complete = self._interfaces_ip_generic(device, driver, ifaces)
 
         if ip_collection_complete:
             self._detect_stale_ips(device)
         else:
             self._log_warning("IP collection did not complete; skipping stale IP detection.")
         self._log_success("Interface collection completed")
+
+    @staticmethod
+    def _still_reports_mac(device, holder, netbox_mac, ifaces):
+        """True when the interface holding a MAC reports it in this run too.
+
+        A bundle and its members, or every port of some platforms, share
+        one address, while a MACAddress belongs to a single interface.
+        Leaving it with a holder that is still right keeps the interfaces
+        from taking it from each other on every run.
+        """
+        reported = ifaces.get(holder.name, {}).get("mac_address")
+        try:
+            same_mac = EUI(reported or "") == netbox_mac.mac_address
+        except AddrFormatError:
+            return False
+        return same_mac and device.vc_interfaces().filter(pk=holder.pk).exists()
 
     def _interfaces_logical(self, device, ifaces):
         """Process logical interfaces from enhanced driver data (LAG, IPs, VRFs)."""
@@ -1342,7 +1375,7 @@ class NapalmCollector:
 
             nb_iface = self._get_or_create_interface(device, iface_name, iface_data)
             if nb_iface is None:
-                self._record_missing_interface(device, iface_name)
+                self._record_missing_interface(device, iface_name, iface_data)
                 continue
 
             # --- LAG membership ---
@@ -1373,7 +1406,7 @@ class NapalmCollector:
                             object_repr=f"{self._entry_label(EntryKindChoices.KIND_LAG, nb_iface)} -> {ae_name}",
                         )
                         if self._should_apply():
-                            ae_iface = self._get_or_create_interface(device, ae_name)
+                            ae_iface = self._get_or_create_interface(device, ae_name, ifaces.get(ae_name))
                             nb_iface.lag = ae_iface
                             nb_iface.save()
                             self._mark_entry_applied(entry, nb_iface)
@@ -1404,7 +1437,7 @@ class NapalmCollector:
 
                 nb_li = self._get_or_create_interface(device, li_name, li_data)
                 if nb_li is None:
-                    self._record_missing_interface(device, li_name)
+                    self._record_missing_interface(device, li_name, li_data)
                     continue
 
                 for fam_name, fam_data in families.items():
@@ -1439,7 +1472,7 @@ class NapalmCollector:
 
                         self._record_ip_entry(device, nb_li, cidr, net, netbox_vrf)
 
-    def _interfaces_ip_generic(self, device, driver):
+    def _interfaces_ip_generic(self, device, driver, ifaces):
         """Collect IPs/VRFs using standard NAPALM get_interfaces_ip().
 
         Returns True when IP collection completed, False when the RPC
@@ -1452,9 +1485,13 @@ class NapalmCollector:
         network_instances = dict(self._get_network_instances(driver))
 
         for iface_name, family_data in interfaces_ip.items():
-            nb_li = self._get_or_create_interface(device, iface_name)
+            if not self._interfaces_re.match(iface_name):
+                continue
+
+            iface_data = ifaces.get(iface_name, {})
+            nb_li = self._get_or_create_interface(device, iface_name, iface_data)
             if nb_li is None:
-                self._record_missing_interface(device, iface_name)
+                self._record_missing_interface(device, iface_name, iface_data)
                 continue
 
             # Resolve VRF from network instances. An absent netbox_vrf key
@@ -1492,9 +1529,9 @@ class NapalmCollector:
 
         Only interfaces this run actually inspected are swept: names the
         configured regex excludes, and interfaces whose IPs were skipped
-        (unresolvable VRF), keep their assignments. An address the plan's
-        grace period still covers is marked orphaned rather than
-        unassigned.
+        (unresolvable VRF), keep their assignments. So do link-local
+        addresses, which are never collected. An address the plan's grace
+        period still covers is marked orphaned rather than unassigned.
         """
         iface_ct = ContentType.objects.get_for_model(Interface)
         device_iface_ids = [
@@ -1507,7 +1544,11 @@ class NapalmCollector:
             assigned_object_id__in=device_iface_ids,
             tags__slug=AUTO_D_TAG_SLUG,
         )
-        absent_ips = [ip for ip in stale_ips if (str(ip.address), ip.vrf_id) not in self._seen_ips]
+        absent_ips = [
+            ip
+            for ip in stale_ips
+            if (str(ip.address), ip.vrf_id) not in self._seen_ips and not self._is_ipv6_link_local(str(ip.address))
+        ]
         for ip in self._past_grace(device, IPAddress, absent_ips):
             current_values = {
                 "ip_address": str(ip.address),
@@ -1530,22 +1571,24 @@ class NapalmCollector:
                 ip.save()
                 self._mark_entry_applied(entry, ip)
 
+    @transaction.atomic
     def _record_ip_entry(self, device, nb_li, cidr, net, netbox_vrf):
-        """Record and optionally apply a single IP address entry."""
+        """Record and optionally apply a single IP address entry.
+
+        IPv6 link-local addresses are not recorded: every link reuses the
+        same range, so they would all land in one shared prefix.
+
+        One transaction per address, so the prefix, the address and the
+        entry saying they were applied are written together or not at all.
+        """
+        if self._is_ipv6_link_local(cidr):
+            return
+
         li_name = nb_li.name
         vrf_name = netbox_vrf.name if netbox_vrf else None
 
-        existing_ip = IPAddress.objects.filter(address=cidr, vrf=netbox_vrf).first()
-        if not existing_ip:
-            action = EntryActionChoices.ACTION_NEW
-        elif (
-            existing_ip.assigned_object is not None
-            and existing_ip.assigned_object != nb_li
-            and existing_ip.tags.filter(slug=AUTO_D_TAG_SLUG).exists()
-        ):
-            action = EntryActionChoices.ACTION_CHANGED
-        else:
-            action = EntryActionChoices.ACTION_CONFIRMED
+        ip_plan = plan_interface_ip(device, nb_li, cidr, netbox_vrf)
+        existing_ip = ip_plan.nb_ip
         detected = {
             "logical_interface": li_name,
             "ip_address": cidr,
@@ -1553,12 +1596,12 @@ class NapalmCollector:
             "prefix": str(net),
         }
         current_values = None
-        if action == EntryActionChoices.ACTION_CHANGED and existing_ip:
+        if ip_plan.action == EntryActionChoices.ACTION_CHANGED:
             current_values = {
-                "assigned_object": str(existing_ip.assigned_object),
+                "assigned_object": assignment_label(existing_ip.assigned_object, device),
             }
         entry = self._record_entry(
-            action=action,
+            action=ip_plan.action,
             collector_type=self._collector_type,
             device=device,
             detected_values=detected,
@@ -1572,6 +1615,11 @@ class NapalmCollector:
 
         vrf_id = netbox_vrf.pk if netbox_vrf else None
         self._seen_ips.add((cidr, vrf_id))
+
+        if ip_plan.conflict:
+            # The entry stays pending: somebody has to decide in NetBox.
+            self._log_warning(ip_plan.conflict)
+            return
 
         if self._should_apply():
             # Create prefix (skip host routes)
@@ -1589,25 +1637,11 @@ class NapalmCollector:
                     return
                 if prefix_created:
                     nb_prefix.tags.add(get_discovery_tag())
-            # Create/get IPAddress
-            try:
-                nb_ip, created = get_or_create_ip(
-                    cidr,
-                    vrf=netbox_vrf,
-                    assigned_object=nb_li,
-                    description=f"Discovered on {device} ({self._now.date()})",
-                )
-            except IPAddress.MultipleObjectsReturned:
-                self._log_warning(duplicate_object_warning("IP", cidr))
-                return
+            nb_ip, created = assign_interface_ip(
+                ip_plan, nb_li, cidr, netbox_vrf, description=f"Discovered on {device} ({self._now.date()})"
+            )
             if created:
                 self._log_success(f"Created IP `{cidr}` on `{li_name}`")
-            elif nb_ip.assigned_object is None:
-                nb_ip.assigned_object = nb_li
-                nb_ip.save()
-            elif nb_ip.assigned_object != nb_li and nb_ip.tags.filter(slug=AUTO_D_TAG_SLUG).exists():
-                nb_ip.assigned_object = nb_li
-                nb_ip.save()
             self._mark_entry_applied(
                 entry, nb_ip, object_repr=self._entry_label(EntryKindChoices.KIND_IP_ADDRESS, nb_ip, nb_li)
             )
@@ -2486,34 +2520,36 @@ class NapalmCollector:
             FactsReportDeviceOutcome.objects.bulk_create(self._device_outcomes)
             self._device_outcomes = []
 
-    def _finalize_report(self, status, error_message=""):
+    def _finalize_report(self, status=None, error_message=""):
         """Close the report out on the status the run ended on.
 
-        Both ends of execute() finish a report the same way -- write what
+        Every end of execute() finishes a report the same way -- write what
         the run learned about its devices, recompute the entry counts,
-        stamp the completion -- and differ only in the status they land on
-        and what they have to say about it, so the shape lives here once.
+        stamp the completion -- and differs only in the status it lands on
+        and what it has to say about it, so the shape lives here once.
+        Without an explicit status the report's own entries decide it.
         """
         self._record_device_outcomes()
-        self._report.update_summary()
+        update_report_status(self._report)
         self._report.completed_at = timezone.now()
-        self._report.status = status
+        if status is not None:
+            self._report.status = status
         self._report.error_message = error_message[:REPORT_ERROR_LENGTH]
         self._report.save(update_fields=["completed_at", "status", "error_message"])
 
     def _collect_one_device(self, device, collect):
-        """Run one device's pass, returning the seconds it was dialed for.
+        """Run one device's pass.
 
-        None means the run never got as far as a connection, so there is no
-        dial time to report; by then the reason has been logged and tallied.
-        Everything the device itself answered with, or failed to, happens
-        inside the timed region.
+        A pass that never gets as far as a connection leaves _dial_started
+        unset, so there is no dial time to report; by then the reason has
+        been logged and tallied. Everything the device itself answered
+        with, or failed to, happens after it is set.
         """
         # Resolved before any network access, so a device this plan cannot
         # collect from costs no connection to discover.
         resolved = self._resolve_device_driver(device)
         if resolved is None:
-            return None
+            return
         driver_class, self._current_driver_name = resolved
 
         try:
@@ -2524,9 +2560,9 @@ class NapalmCollector:
         except ValueError:
             self._log_warning("Device has no usable IP address configured. Skipping.")
             self._skip_device(DeviceSkipReasons.NO_IP)
-            return None
+            return
 
-        started = monotonic()
+        self._dial_started = monotonic()
         connected = False
         auth_detail = ""
         connection_detail = ""
@@ -2553,7 +2589,34 @@ class NapalmCollector:
                 self._skip_device(DeviceSkipReasons.AUTH_FAILED, auth_detail)
             else:
                 self._skip_device(DeviceSkipReasons.UNREACHABLE, connection_detail)
-        return round(monotonic() - started, 3)
+
+    def _collect_isolated(self, device, collect):
+        """Run one device's pass so that its failure stays its own.
+
+        Returns the seconds the device was dialed for, or None when it never
+        was. An unexpected error -- a payload shape no collector foresaw, a
+        write NetBox refused, a driver exception NAPALM does not translate --
+        says nothing about the devices still to come, so it becomes this
+        device's outcome and the run moves on. The traceback goes to the
+        application log, because the same path also catches plain defects.
+
+        The job timeout is the exception to that: it speaks for the whole
+        run and is raised only once, so swallowing it would leave the
+        remaining devices with no limit at all.
+        """
+        self._dial_started = None
+        try:
+            self._collect_one_device(device, collect)
+        except BaseTimeoutException:
+            raise
+        except Exception as exc:
+            detail = f"{type(exc).__name__}: {exc}"
+            logger.exception("Collection from device %s failed unexpectedly", device)
+            self._log_failure(f"Collection failed unexpectedly: {detail}")
+            self._skip_device(DeviceSkipReasons.ERROR, detail)
+        if self._dial_started is None:
+            return None
+        return round(monotonic() - self._dial_started, 3)
 
     def execute(self):
         """Execute the collection job."""
@@ -2592,7 +2655,7 @@ class NapalmCollector:
                 # rather than by the entry recorder: an entry may name a
                 # device other than the one being collected from.
                 entries_before = self._report.entries.count()
-                duration = self._collect_one_device(device, collect)
+                duration = self._collect_isolated(device, collect)
                 self._device_outcomes.append(
                     self._build_device_outcome(
                         device,
@@ -2603,26 +2666,32 @@ class NapalmCollector:
 
             self._log_run_summary()
         except Exception as exc:
-            # Safety net: fail the report on unhandled exceptions. The devices
-            # already accounted for are still written: a run that died on its
+            # Safety net for what is not one device's failure: the job
+            # timeout, or a database that stopped answering. The devices
+            # already accounted for are still written: a run that ended on its
             # fortieth device should not lose what the first thirty-nine said.
             self._finalize_report(ReportStatusChoices.STATUS_FAILED, str(exc))
             raise
         else:
             if self._device_count and not self._collected_count():
-                # Every device the run attempted was skipped or failed, so
-                # the report holds nothing to review. Saying so is the whole
-                # point: a report that sits Pending with no entries reads as
+                # No device the run attempted was collected to the end. Saying
+                # so is the whole point: a report that sits Pending with no entries reads as
                 # a clean run, and a plan that reaches none of its scope
                 # would stay invisible until someone read the job log.
                 self._finalize_report(
                     ReportStatusChoices.STATUS_FAILED,
                     self._nothing_collected_message(),
                 )
+            elif self._should_apply() and not self._report.entries.exists():
+                # A run that writes as it goes and found nothing to write
+                # leaves nothing to review; the entries alone would call
+                # the empty report Pending.
+                self._finalize_report(ReportStatusChoices.STATUS_APPLIED)
             else:
-                self._finalize_report(
-                    ReportStatusChoices.STATUS_APPLIED if self._should_apply() else ReportStatusChoices.STATUS_PENDING
-                )
+                # The mode does not decide this: a direct-apply run leaves
+                # some entries pending on purpose, a missing VRF for one,
+                # and those still need a reviewer.
+                self._finalize_report()
             # Announce the finished report once, after its counts and final
             # status are persisted, so event rules see what a reviewer would.
             enqueue_report_ready(self._report)

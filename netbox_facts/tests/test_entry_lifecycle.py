@@ -421,6 +421,37 @@ class EntryTabControlsTest(ApplierTestMixin, TestCase):
 
         self.assert_controls(response, present=(), absent=("apply", "skip", "retry", "unskip"))
 
+    def test_each_tab_offers_its_transitions_in_bulk(self):
+        """#204: the bulk bar shows on every status with something left to decide."""
+        bulk_names = {
+            EntryStatusChoices.STATUS_PENDING: ("apply", "skip", "rediff"),
+            EntryStatusChoices.STATUS_FAILED: ("retry",),
+            EntryStatusChoices.STATUS_SKIPPED: ("unskip",),
+            EntryStatusChoices.STATUS_APPLIED: (),
+        }
+        every_name = {name for names in bulk_names.values() for name in names}
+        for status, names in bulk_names.items():
+            make_entry(self.report, self.device, status)
+            with self.subTest(status):
+                content = self.client.get(tab_url(status, self.report)).content.decode()
+
+                # Only the bulk buttons are named after their transition; the
+                # per-row ones all submit under row_pk.
+                offered = {name for name in every_name if content.count(f'type="submit" name="{name}"') == 1}
+                self.assertEqual(offered, set(names))
+                self.assertEqual(f'name="entry_status" value="{status}"' in content, bool(names))
+
+    def test_bulk_controls_need_the_apply_permission(self):
+        """Whoever may only view the report is offered nothing to submit."""
+        make_entry(self.report, self.device, EntryStatusChoices.STATUS_PENDING)
+        self.remove_permissions("netbox_facts.apply_factsreport")
+
+        response = self.client.get(tab_url(EntryStatusChoices.STATUS_PENDING, self.report))
+
+        self.assertHttpStatus(response, 200)
+        self.assertNotIn('name="entry_status"', response.content.decode())
+        self.assertNotIn('type="submit" name="apply"', response.content.decode())
+
     def test_row_button_carries_its_own_entry_pk(self):
         """Each row posts its own PK under a name the bulk checkboxes do not use."""
         entry = make_entry(self.report, self.device, EntryStatusChoices.STATUS_PENDING)
