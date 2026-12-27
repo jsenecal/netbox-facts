@@ -643,6 +643,7 @@ class ApplyInventoryItemTest(ApplierTestMixin, TestCase):
             description="MPC 4e 3D",
             discovered=True,
         )
+        item.tags.add(AUTO_D_TAG)
         report = FactsReport.objects.create(collection_plan=self.plan)
         entry = FactsReportEntry.objects.create(
             report=report,
@@ -673,7 +674,7 @@ class ApplyInventoryItemTest(ApplierTestMixin, TestCase):
 
     def test_apply_stale_inventory_item(self):
         """Applying a STALE entry should delete the discovered InventoryItem."""
-        InventoryItem.objects.create(
+        item = InventoryItem.objects.create(
             device=self.device,
             name="FPC 1",
             serial="GONE_SN",
@@ -681,6 +682,7 @@ class ApplyInventoryItemTest(ApplierTestMixin, TestCase):
             description="Old card",
             discovered=True,
         )
+        item.tags.add(AUTO_D_TAG)
         report = FactsReport.objects.create(collection_plan=self.plan)
         entry = FactsReportEntry.objects.create(
             report=report,

@@ -22,6 +22,14 @@ Releases prior to 1.0.x use the legacy `## VERSION (DATE)` heading style.
 
 ### Fixed
 
+- Chassis inventory sync no longer changes or deletes `InventoryItem`s the
+  plugin does not own (those without the Automatically Discovered tag),
+  including through the cascade from a stale parent item. (#68)
+- Inventory items under a skipped component, such as a BUILTIN PIC, are now
+  created under their nearest recorded ancestor instead of at the top level.
+  Items already at the top level are not moved. (#67)
+- A nested parent module that the current run does not track is now found in
+  NetBox, so its child Module is reconciled into the right bay. (#66)
 - The MAC address detail page's Interfaces tab badge always showed 0 even
   when the tab listed rows. NetBox's own `dcim.MACAddress` model already
   owns the `mac_addresses` reverse name that the plugin's `interfaces` M2M

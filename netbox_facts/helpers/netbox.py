@@ -4,7 +4,7 @@ import ipaddress
 from collections.abc import Generator
 from typing import Any
 
-from dcim.models.device_components import Interface
+from dcim.models.device_components import Interface, InventoryItem
 from dcim.models.devices import Device
 from django.db.models import Q
 from django.http import QueryDict
@@ -352,6 +352,20 @@ def resolve_vrf_or_fail(name):
         return resolve_vrf(name)
     except VRF.DoesNotExist as exc:
         raise ValueError(f"VRF {name} not found; not applying into the global table") from exc
+
+
+def owned_inventory_items(device):
+    """InventoryItems the plugin created: flagged discovered and carrying its tag.
+
+    Other tools set the discovered flag too, so the flag alone does not make
+    an item the plugin's to change or delete.
+    """
+    return InventoryItem.objects.filter(device=device, discovered=True, tags__slug=AUTO_D_TAG_SLUG)
+
+
+def has_unowned_descendants(item):
+    """Deleting an InventoryItem cascades, so report children the plugin does not own."""
+    return item.get_descendants().exclude(pk__in=owned_inventory_items(item.device).values("pk")).exists()
 
 
 def create_module(device, module_bay, module_type, serial):

@@ -44,10 +44,15 @@ hardware modules.
 For each chassis module:
 
 - Skip `BUILTIN` modules and Routing Engines (the latter are covered by
-  `get_facts`).
+  `get_facts`). Children of a skipped row are filed under the nearest
+  ancestor that has an `InventoryItem`. Items created earlier keep their
+  current parent.
 - Compare to the existing `InventoryItem` for the device by name. Action
   is `new`, `changed` (serial / part_id / description differ), or
-  `confirmed`.
+  `confirmed`. An item the plugin does not own (see
+  [Item ownership](#item-ownership)) is never changed: when it differs
+  from the chassis, the run logs a warning and records no inventory entry
+  for it.
 - If a matching `dcim.ModuleBay` and `dcim.ModuleType` exist for the
   device's manufacturer (matched on `part_number`, then `model`), an
   additional Module entry is emitted with `object_repr = "Module <bay>"`.
@@ -81,10 +86,21 @@ For a chassis module:
 
 ## Stale detection
 
-- `InventoryItem` rows on this device with `discovered=True` whose names
-  were not seen this run are flagged `stale`. Apply deletes them.
+- `InventoryItem` rows on this device that the plugin owns and whose names
+  were not seen this run are flagged `stale`. Apply deletes them. An item
+  with a child item the plugin does not own is kept, with a warning,
+  because deleting it would delete the child too.
 - `Module` rows on this device tagged **Automatically Discovered** whose
   bays were not visited are flagged `stale`. Apply deletes them.
+
+## Item ownership
+
+The plugin owns an `InventoryItem` only when it has both `discovered=True`
+and the **Automatically Discovered** tag, which is how the plugin creates
+them. Items entered by hand or by other tools, including ones flagged
+`discovered`, are neither updated nor deleted. Applying an older entry
+that would do either fails with a message naming the item. Removing the
+tag from an item therefore hands it over to you.
 
 ## Apply specifics
 
