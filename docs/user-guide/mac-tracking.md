@@ -14,7 +14,7 @@ Both models live in `netbox_facts/models/mac.py`.
 | `description` | Free text. |
 | `vendor` | FK to `MACVendor`. Auto-populated; not user-editable. |
 | `interfaces` | M2M to `dcim.Interface` via `MACAddressInterfaceRelation`. Populated by ARP/NDP, ethernet switching, and EVPN collectors. |
-| `ip_addresses` | M2M to `ipam.IPAddress` via `MACAddressIPAddressRelation`. Populated by ARP/NDP collectors. |
+| `ip_addresses` | M2M to `ipam.IPAddress` via `MACAddressIPAddressRelation`. Populated by ARP/NDP collectors, which also remove links that have gone [stale](../collectors/arp-ndp.md#stale-detection). |
 | `device_interface` | One-to-one to `dcim.Interface`. Set by the **interfaces** collector to record where the MAC is physically owned. |
 | `last_seen` | Timestamp of the most recent collection that touched this MAC. |
 | `discovery_method` | One of `CollectionTypeChoices` values; whichever collector last touched the record. |

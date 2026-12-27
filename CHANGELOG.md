@@ -32,6 +32,21 @@ Releases prior to 1.0.x use the legacy `## VERSION (DATE)` heading style.
   list's "Occurrences" column was not affected: its `Count("interfaces")`
   annotation resolves the field declared on `MACAddress` directly and never
   needed the colliding reverse name. (#192)
+- ARP/NDP collection no longer files neighbors of an interface in the global
+  table when the device VRF is missing from NetBox or its name is ambiguous;
+  the interface is reported once and skipped. (#118)
+- ARP/NDP collection only accepts a covering prefix from the routing table the
+  neighbor was learned in. A global-table neighbor covered only by a prefix
+  inside a VRF is now skipped with a warning. (#117)
+- ARP/NDP stale detection no longer flags addresses that are in the table under
+  a different mask or in a skipped row, nor addresses another device was the
+  last to report. (#62)
+- Applying a stale ARP/NDP entry now removes the link between the address and
+  the device's MACs, with a journal entry on the address, instead of reporting
+  success without doing anything. Applying runs do the same on their own once a
+  stale grace period has run out; without a grace period the entry stays
+  pending for review. The IP address itself is never deleted or unassigned.
+  (#61)
 - Cloning a Collection Plan no longer carries its credentials into the new
   plan's creation link. NetBox renders cloned attributes into the link's
   querystring, so a stored username, password or enable secret ended up in
