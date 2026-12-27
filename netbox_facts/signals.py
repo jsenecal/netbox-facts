@@ -61,34 +61,41 @@ def protect_discovery_tag_delete(instance, **kwargs):  # pylint: disable=unused-
 def handle_mac_change(instance: MACAddress, **kwargs):  # pylint: disable=unused-argument
     """
     Update vendor foreign key when MACAddress is created or updated.
+
+    A vendor that already covers the address is left alone. Anything else --
+    no vendor, or one whose prefix no longer matches because the address or
+    the prefix was edited -- is resolved again, and a prefix nobody can name
+    ends with no vendor rather than with the wrong one.
     """
-    if instance.vendor is None:
-        try:
-            vendor = MACVendor.objects.get_by_mac_address(instance.mac_address)
-            MACAddress.objects.filter(pk=instance.pk).update(vendor=vendor)
-        except MACVendor.DoesNotExist:  # pylint: disable=no-member # type: ignore
-            vendor_name = instance.vendor_name_from_mac_address
-            if vendor_name is None:
-                return
-            try:
-                manufacturer = Manufacturer.objects.get(name=vendor_name)
-            except (
-                Manufacturer.DoesNotExist  # pylint: disable=no-member # type: ignore
-            ):
-                other_vendor = MACVendor.objects.filter(vendor_name=vendor_name).exclude(manufacturer=None).first()
-                if other_vendor is not None:
-                    manufacturer = other_vendor.manufacturer
-                else:
-                    manufacturer = None
-            vendor = MACVendor(
-                manufacturer=manufacturer,
-                vendor_name=vendor_name,
-                mac_prefix=instance.mac_address,
-            )
-            vendor.save()
-    elif int(instance.vendor.mac_prefix) & ~0x0000FFFFFF != int(instance.mac_address) & ~0x0000FFFFFF:
+    linked = instance.vendor
+    if linked is not None and int(linked.mac_prefix) & ~0x0000FFFFFF == int(instance.mac_address) & ~0x0000FFFFFF:
+        return
+
+    try:
         vendor = MACVendor.objects.get_by_mac_address(instance.mac_address)
+    except MACVendor.DoesNotExist:  # pylint: disable=no-member # type: ignore
+        vendor = _create_vendor_from_registry(instance)
+
+    if vendor != linked:
         MACAddress.objects.filter(pk=instance.pk).update(vendor=vendor)
+        instance.vendor = vendor
+
+
+def _create_vendor_from_registry(mac: MACAddress) -> MACVendor | None:
+    """Create the vendor the IEEE registry names for a MAC, or None if it names none."""
+    vendor_name = mac.vendor_name_from_mac_address
+    if vendor_name is None:
+        return None
+    try:
+        manufacturer = Manufacturer.objects.get(name=vendor_name)
+    except Manufacturer.DoesNotExist:  # pylint: disable=no-member # type: ignore
+        other_vendor = MACVendor.objects.filter(vendor_name=vendor_name).exclude(manufacturer=None).first()
+        manufacturer = other_vendor.manufacturer if other_vendor is not None else None
+    return MACVendor.objects.create(
+        manufacturer=manufacturer,
+        vendor_name=vendor_name,
+        mac_prefix=mac.mac_address,
+    )
 
 
 @receiver(post_save, sender=MACVendor)

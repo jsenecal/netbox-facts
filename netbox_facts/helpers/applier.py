@@ -13,7 +13,7 @@ from django.db.models import F
 from django.utils import timezone
 from extras.choices import JournalEntryKindChoices
 from extras.models.models import JournalEntry
-from ipam.models.ip import IPAddress, Prefix
+from ipam.models.ip import Prefix
 from ipam.models.vrfs import VRF
 from rest_framework.exceptions import ValidationError as DRFValidationError
 
@@ -27,6 +27,7 @@ from netbox_facts.choices import (
 )
 from netbox_facts.constants import AUTO_D_TAG_SLUG
 from netbox_facts.helpers.current_state import snapshot_entry
+from netbox_facts.helpers.interface_ips import assign_interface_ip, device_ip_record, plan_interface_ip
 from netbox_facts.helpers.netbox import (
     claim_device_interface,
     connected_prefix_length,
@@ -43,6 +44,7 @@ from netbox_facts.helpers.netbox import (
     resolve_device_by_name,
     resolve_vrf,
     resolve_vrf_or_fail,
+    unlink_stale_neighbor_ip,
     update_or_replace_module,
 )
 from netbox_facts.helpers.orphans import release_orphan_candidates
@@ -523,8 +525,12 @@ def _apply_arp_entry(entry, now):
 
     The collector creates two entries per ARP/NDP hit, one of kind
     mac_address and one of kind ip_address. Each entry only creates or links
-    to its own object type.
+    to its own object type. A stale entry only ever concerns an address.
     """
+    if entry.action == EntryActionChoices.ACTION_STALE:
+        _apply_stale_neighbor_ip(entry, now)
+        return
+
     dv = entry.detected_values
     mac_addr = dv.get("mac", "")
     ip_str = dv.get("ip", "")
@@ -565,6 +571,17 @@ def _apply_arp_entry(entry, now):
             netbox_mac, _ = MACAddress.objects.get_or_create(mac_address=mac_addr)
             netbox_mac.ip_addresses.add(nb_ip)
         set_entry_object(entry, nb_ip)
+
+
+def _apply_stale_neighbor_ip(entry, now):
+    """Unlink a stale auto-discovered address from the device's MACs."""
+    nb_ip = entry.object
+    if nb_ip is None:
+        logger.warning("IP %s not found for stale entry %s", entry.current_values.get("ip"), entry.pk)
+        return
+    if not nb_ip.tags.filter(slug=AUTO_D_TAG_SLUG).exists():
+        raise ValueError(f"IP {nb_ip} is not automatically discovered (any more); leaving it alone")
+    unlink_stale_neighbor_ip(entry.device, nb_ip, entry.get_collector_type_display(), now)
 
 
 def _apply_ndp_entry(entry, now):
@@ -643,7 +660,12 @@ def _apply_stale_inventory_item(entry):
 
 
 def _apply_module(entry):
-    """Apply a chassis Module entry (NEW or CHANGED)."""
+    """Apply a chassis Module entry (NEW, CHANGED or CONFIRMED).
+
+    A CONFIRMED entry means the bay already holds the detected module, so
+    applying it writes nothing: the entry just points at the installed
+    Module, like an already-satisfied inventory item.
+    """
     dv = entry.detected_values
     module_bay_id = dv.get("module_bay_id")
     module_type_id = dv.get("module_type_id")
@@ -659,6 +681,10 @@ def _apply_module(entry):
         if mod is None:
             raise ValueError(f"No installed module in bay {bay.name} to update")
         mod = update_or_replace_module(entry.device, bay, mod, mod_type, serial)
+    else:
+        mod = getattr(bay, "installed_module", None)
+        if mod is None:
+            raise ValueError(f"No installed module in bay {bay.name} for a {entry.action} entry")
 
     set_entry_object(entry, mod)
 
@@ -698,6 +724,27 @@ def _apply_interfaces_entry(entry, now):
         _apply_interfaces_mac(entry, dv, now)
 
 
+def _reported_interface(entry, name):
+    """Return the interface an entry refers to, creating it if missing.
+
+    A LAG or address entry names an interface without describing it. The
+    report usually holds the entry that does, and entries can be applied
+    in any order, so a missing interface is created from that description.
+    """
+    try:
+        return entry.device.vc_interfaces().get(name=name)
+    except Interface.DoesNotExist:
+        pass
+
+    reported = entry.report.entries.filter(
+        device=entry.device,
+        entry_kind__in=(EntryKindChoices.KIND_INTERFACE, EntryKindChoices.KIND_INTERFACE_MAC),
+        detected_values__interface=name,
+    ).first()
+    nb_iface, _ = get_or_create_interface(entry.device, name, reported and reported.detected_values)
+    return nb_iface
+
+
 def _apply_interfaces_mac(entry, dv, now):
     """Apply an interface MAC entry, creating the interface if missing."""
     mac_addr = dv.get("mac_address", "")
@@ -705,7 +752,7 @@ def _apply_interfaces_mac(entry, dv, now):
 
     nb_iface = None
     if iface_name:
-        nb_iface = get_or_create_interface(entry.device, iface_name)
+        nb_iface, _ = get_or_create_interface(entry.device, iface_name, dv)
 
     if not mac_addr:
         # MAC-less interface entry (detect-only run against a missing
@@ -717,7 +764,11 @@ def _apply_interfaces_mac(entry, dv, now):
 
     netbox_mac, created = get_or_create_mac(mac_addr)
 
-    if nb_iface is not None:
+    # Only a changed entry told the reviewer that the MAC leaves another
+    # interface. Under any other action a holder found here is one of several
+    # interfaces sharing the MAC, or newer than the entry, and keeps it.
+    unclaimed = netbox_mac.device_interface_id is None
+    if nb_iface is not None and (unclaimed or entry.action == EntryActionChoices.ACTION_CHANGED):
         claim_device_interface(netbox_mac, nb_iface)
 
     netbox_mac.discovery_method = CollectionTypeChoices.TYPE_INTERFACES
@@ -730,8 +781,8 @@ def _apply_interfaces_lag(entry, dv):
     """Apply a LAG membership entry."""
     iface_name = dv["interface"]
     ae_name = dv["lag_parent"]
-    nb_iface = get_or_create_interface(entry.device, iface_name)
-    ae_iface = get_or_create_interface(entry.device, ae_name)
+    nb_iface = _reported_interface(entry, iface_name)
+    ae_iface = _reported_interface(entry, ae_name)
     nb_iface.lag = ae_iface
     nb_iface.save()
     set_entry_object(entry, nb_iface)
@@ -746,7 +797,7 @@ def _apply_interfaces_ip(entry, dv, now):
 
     vrf = resolve_vrf_or_fail(vrf_name)
 
-    nb_li = get_or_create_interface(entry.device, li_name)
+    nb_li = _reported_interface(entry, li_name)
 
     # Create prefix if non-host-route
     if prefix_str:
@@ -762,19 +813,10 @@ def _apply_interfaces_ip(entry, dv, now):
             if prefix_created:
                 nb_prefix.tags.add(get_discovery_tag())
 
-    # Create/get IPAddress
-    nb_ip, created = get_or_create_ip(
-        cidr,
-        vrf=vrf,
-        assigned_object=nb_li,
-        description=f"Discovered on {entry.device} ({now.date()})",
+    ip_plan = plan_interface_ip(entry.device, nb_li, cidr, vrf)
+    nb_ip, _ = assign_interface_ip(
+        ip_plan, nb_li, cidr, vrf, description=f"Discovered on {entry.device} ({now.date()})"
     )
-    if not created and nb_ip.assigned_object is None:
-        nb_ip.assigned_object = nb_li
-        nb_ip.save()
-    elif nb_ip.assigned_object != nb_li and nb_ip.tags.filter(slug=AUTO_D_TAG_SLUG).exists():
-        nb_ip.assigned_object = nb_li
-        nb_ip.save()
     set_entry_object(entry, nb_ip)
 
 
@@ -791,10 +833,9 @@ def _apply_stale_interfaces_ip(entry):
         except VRF.DoesNotExist:
             logger.warning("VRF %s not found for stale IP entry %s", vrf_name, entry.pk)
 
-    try:
-        nb_ip = IPAddress.objects.get(address=cidr, vrf=vrf)
-    except IPAddress.DoesNotExist:
-        logger.warning("IP %s not found for stale entry %s", cidr, entry.pk)
+    nb_ip = device_ip_record(entry.device, cidr, vrf, preferred_pk=entry.object_id)
+    if nb_ip is None:
+        logger.warning("IP %s not found on %s for stale entry %s", cidr, entry.device, entry.pk)
         return
 
     if not nb_ip.tags.filter(slug=AUTO_D_TAG_SLUG).exists():
@@ -822,6 +863,11 @@ def _apply_lldp_entry(entry, now):
     remote_device = resolve_device_by_name(remote_device_name)
     remote_iface = remote_device.vc_interfaces().get(name=remote_iface_name)
 
+    # Both ends of a link report it, so the cable may already be there from
+    # the other end's entry. Only a cable to somewhere else is a conflict.
+    if remote_iface in local_iface.link_peers:
+        set_entry_object(entry, local_iface.cable)
+        return
     if local_iface.cable_id is not None or remote_iface.cable_id is not None:
         raise ValueError("Interface already has a cable")
 

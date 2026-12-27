@@ -55,10 +55,18 @@ interfaces exist and neither is already cabled).
 
 The corresponding apply handler in
 `netbox_facts/helpers/applier.py::_apply_lldp_entry` re-runs the same
-checks in case the topology changed between detection and apply (one of
-the interfaces having gained a cable in the interim raises
-`ValueError("Interface already has a cable")`, marking the entry as
-failed).
+checks in case the topology changed between detection and apply:
+
+- A cable that already connects the two interfaces is what the entry asks
+  for. The entry is marked applied and points at that cable, which is
+  left as it is.
+- A cable from either interface to anywhere else raises
+  `ValueError("Interface already has a cable")`, marking the entry as
+  failed.
+
+A detect-only plan that covers both ends of an uncabled link records one
+entry per end. Applying both creates a single cable, and both entries
+point at it.
 
 ## Skip conditions
 

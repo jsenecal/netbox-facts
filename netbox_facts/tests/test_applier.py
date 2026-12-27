@@ -2,6 +2,7 @@ import unittest
 
 from dcim.choices import DeviceStatusChoices
 from dcim.models import (
+    Cable,
     Device,
     DeviceRole,
     DeviceType,
@@ -129,6 +130,62 @@ class ApplyEthernetSwitchingEntryTest(ApplierTestMixin, TestCase):
         self.assertEqual(applied, 1)
         mac = MACAddress.objects.get(mac_address="AA:BB:CC:DD:EE:88")
         self.assertEqual(mac.discovery_method, CollectionTypeChoices.TYPE_L2)
+
+
+class ApplyLLDPEntryTest(ApplierTestMixin, TestCase):
+    """Tests for applying LLDP cable entries (issue #82)."""
+
+    def setUp(self):
+        self.peer = Device.objects.create(
+            name="applier-peer",
+            site=self.site,
+            device_type=self.device_type,
+            role=self.role,
+            status=DeviceStatusChoices.STATUS_ACTIVE,
+        )
+        for device in (self.device, self.peer):
+            for name in ("Ethernet1", "Ethernet2"):
+                Interface.objects.create(device=device, name=name, type="1000base-t")
+        self.report = FactsReport.objects.create(collection_plan=self.plan)
+
+    def _entry(self, local, local_port, remote, remote_port):
+        return FactsReportEntry.objects.create(
+            report=self.report,
+            action=EntryActionChoices.ACTION_NEW,
+            collector_type=CollectionTypeChoices.TYPE_LLDP,
+            device=local,
+            object_repr=f"Cable {local_port} to {remote.name}:{remote_port}",
+            detected_values={
+                "local_interface": local_port,
+                "remote_device": remote.name,
+                "remote_interface": remote_port,
+            },
+        )
+
+    def test_both_ends_of_one_link_apply_to_the_same_cable(self):
+        entries = [
+            self._entry(self.device, "Ethernet1", self.peer, "Ethernet1"),
+            self._entry(self.peer, "Ethernet1", self.device, "Ethernet1"),
+        ]
+
+        self.assertEqual(apply_entries(self.report, [entry.pk for entry in entries]), (2, 0))
+
+        cable = Cable.objects.get()
+        for entry in entries:
+            entry.refresh_from_db()
+            self.assertEqual(entry.status, EntryStatusChoices.STATUS_APPLIED)
+            self.assertEqual(entry.object, cable)
+
+    def test_a_cable_to_another_port_still_fails(self):
+        first = self._entry(self.device, "Ethernet1", self.peer, "Ethernet1")
+        apply_entries(self.report, [first.pk])
+        conflicts = [
+            self._entry(self.device, "Ethernet1", self.peer, "Ethernet2"),
+            self._entry(self.device, "Ethernet2", self.peer, "Ethernet1"),
+        ]
+
+        self.assertEqual(apply_entries(self.report, [entry.pk for entry in conflicts]), (0, 2))
+        self.assertEqual(Cable.objects.count(), 1)
 
 
 class ApplyFailureTest(ApplierTestMixin, TestCase):
@@ -816,6 +873,76 @@ class ApplyModuleTest(ApplierTestMixin, TestCase):
 
         existing_mod.refresh_from_db()
         self.assertEqual(existing_mod.serial, "NEW_SN")
+
+    def test_apply_confirmed_module_marks_entry_applied(self):
+        """Applying a CONFIRMED Module entry should keep the installed Module and mark the entry applied."""
+        bay = ModuleBay.objects.create(device=self.device, name="FPC 0")
+        mod_type = ModuleType.objects.create(
+            manufacturer=self.manufacturer,
+            model="MPC-MOD",
+            part_number="750-12345",
+        )
+        installed_mod = Module.objects.create(
+            device=self.device,
+            module_bay=bay,
+            module_type=mod_type,
+            serial="SAME_SN",
+        )
+        report = FactsReport.objects.create(collection_plan=self.plan)
+        entry = FactsReportEntry.objects.create(
+            report=report,
+            action=EntryActionChoices.ACTION_CONFIRMED,
+            collector_type=CollectionTypeChoices.TYPE_INVENTORY,
+            device=self.device,
+            object_repr="Module FPC 0",
+            detected_values={
+                "name": "FPC 0",
+                "component_name": "FPC 0",
+                "serial": "SAME_SN",
+                "part_id": "750-12345",
+                "module_bay_id": bay.pk,
+                "module_type_id": mod_type.pk,
+            },
+        )
+
+        applied, failed = apply_entries(report, [entry.pk])
+        self.assertEqual(applied, 1)
+        self.assertEqual(failed, 0)
+
+        installed_mod.refresh_from_db()
+        self.assertEqual(installed_mod.serial, "SAME_SN")
+        self.assertEqual(Module.objects.filter(device=self.device, module_bay=bay).count(), 1)
+        entry.refresh_from_db()
+        self.assertEqual(entry.status, EntryStatusChoices.STATUS_APPLIED)
+        self.assertEqual(entry.object_id, installed_mod.pk)
+
+    def test_apply_confirmed_module_fails_when_bay_is_empty(self):
+        """A CONFIRMED Module entry whose bay was emptied since detection should fail with the reason."""
+        bay = ModuleBay.objects.create(device=self.device, name="FPC 0")
+        mod_type = ModuleType.objects.create(
+            manufacturer=self.manufacturer,
+            model="MPC-GONE",
+            part_number="750-12345",
+        )
+        report = FactsReport.objects.create(collection_plan=self.plan)
+        entry = FactsReportEntry.objects.create(
+            report=report,
+            action=EntryActionChoices.ACTION_CONFIRMED,
+            collector_type=CollectionTypeChoices.TYPE_INVENTORY,
+            device=self.device,
+            object_repr="Module FPC 0",
+            detected_values={
+                "serial": "SAME_SN",
+                "module_bay_id": bay.pk,
+                "module_type_id": mod_type.pk,
+            },
+        )
+
+        self.assertEqual(apply_entries(report, [entry.pk]), (0, 1))
+
+        entry.refresh_from_db()
+        self.assertEqual(entry.status, EntryStatusChoices.STATUS_FAILED)
+        self.assertIn("No installed module in bay FPC 0", entry.error_message)
 
     def test_apply_stale_module(self):
         """Applying a STALE Module entry should delete the auto-discovered Module."""
