@@ -316,7 +316,7 @@ class ExecuteDispatchTest(ArpNdpCollectorTestMixin, TestCase):
         with self.assertRaises(NotImplementedError):
             collector.execute()
 
-    def test_attribute_error_in_collector_body_propagates(self):
+    def test_attribute_error_in_collector_body_is_reported_as_itself(self):
         """AttributeError inside a collector body stays an AttributeError.
 
         Regression test for issue #43: execute() converted every
@@ -339,5 +339,8 @@ class ExecuteDispatchTest(ArpNdpCollectorTestMixin, TestCase):
         collector._napalm_driver = MagicMock()
         collector.arp = MagicMock(side_effect=AttributeError("real attribute bug"))
 
-        with self.assertRaises(AttributeError):
+        with self.assertLogs("netbox_facts", level="ERROR"):
             collector.execute()
+
+        outcome = collector._report.device_outcomes.get()
+        self.assertEqual(outcome.message, "AttributeError: real attribute bug")
