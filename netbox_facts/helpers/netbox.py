@@ -421,6 +421,34 @@ def has_unowned_descendants(item):
     return item.get_descendants().exclude(pk__in=owned_inventory_items(item.device).values("pk")).exists()
 
 
+def find_inventory_item(device, name):
+    """Return the device's InventoryItem of that name, or None.
+
+    Names are only unique per parent, so an item the plugin owns wins over a
+    namesake.
+    """
+    return (
+        owned_inventory_items(device).filter(name=name).first()
+        or InventoryItem.objects.filter(device=device, name=name).first()
+    )
+
+
+@transaction.atomic
+def create_inventory_item(device, name, parent, serial, part_id, description):
+    """Create an InventoryItem the plugin owns, see owned_inventory_items()."""
+    item = InventoryItem.objects.create(
+        device=device,
+        name=name,
+        parent=parent,
+        serial=serial,
+        part_id=part_id,
+        description=description,
+        discovered=True,
+    )
+    item.tags.add(get_discovery_tag())
+    return item
+
+
 @transaction.atomic
 def create_module(device, module_bay, module_type, serial):
     """Create a Module with adopt/disable-replication flags, tagged with the discovery tag."""

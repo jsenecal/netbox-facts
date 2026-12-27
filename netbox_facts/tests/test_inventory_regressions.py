@@ -434,6 +434,15 @@ class ApplyInventoryItemOwnershipRegressionTest(InventoryItemFixtureMixin, Appli
         self.assertEqual(foreign.serial, "HAND_SN")
         self.assertEqual(entry.status, EntryStatusChoices.STATUS_FAILED)
 
+    def test_new_entry_hangs_under_the_owned_parent_not_its_namesake(self):
+        shelf = self._foreign_item(self.device, "Shelf")
+        self._foreign_item(self.device, "FPC 0", parent=shelf)
+        owned = self._owned_item(self.device, "FPC 0")
+
+        self._apply(EntryActionChoices.ACTION_NEW, name="FPC 0/PIC 0", parent_name="FPC 0")
+
+        self.assertEqual(InventoryItem.objects.get(device=self.device, name="FPC 0/PIC 0").parent, owned)
+
 
 def chassis_row(name, part_id="750-11111"):
     """One get_chassis_inventory row, named the way the Junos driver names it."""

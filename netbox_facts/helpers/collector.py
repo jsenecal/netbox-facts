@@ -65,6 +65,7 @@ from netbox_facts.helpers.napalm import (
 from netbox_facts.helpers.netbox import (
     claim_device_interface,
     connected_prefix_length,
+    create_inventory_item,
     create_module,
     detect_interface_type,
     duplicate_object_warning,
@@ -903,16 +904,7 @@ class NapalmCollector:
                         parent_item = created_items.get(item_parent_name) or existing_items.get(item_parent_name)
 
                     if action == EntryActionChoices.ACTION_NEW:
-                        item = InventoryItem.objects.create(
-                            device=device,
-                            name=name,
-                            parent=parent_item,
-                            serial=serial,
-                            part_id=part_id,
-                            description=description,
-                            discovered=True,
-                        )
-                        item.tags.add(get_discovery_tag())
+                        item = create_inventory_item(device, name, parent_item, serial, part_id, description)
                         created_items[name] = item
                         self._mark_entry_applied(
                             entry, item, object_repr=self._entry_label(EntryKindChoices.KIND_INVENTORY_ITEM, item)

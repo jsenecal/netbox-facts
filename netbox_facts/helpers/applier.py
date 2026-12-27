@@ -30,7 +30,9 @@ from netbox_facts.helpers.current_state import snapshot_entry
 from netbox_facts.helpers.netbox import (
     claim_device_interface,
     connected_prefix_length,
+    create_inventory_item,
     create_module,
+    find_inventory_item,
     get_discovery_tag,
     get_or_create_host_ip,
     get_or_create_interface,
@@ -607,28 +609,14 @@ def _apply_inventory_item(entry):
     description = dv.get("description", "")
 
     # Resolve parent InventoryItem if this is a sub-module
-    parent = None
-    if parent_name:
-        parent = InventoryItem.objects.filter(
-            device=entry.device,
-            name=parent_name,
-        ).first()
+    parent = find_inventory_item(entry.device, parent_name) if parent_name else None
 
-    owned = owned_inventory_items(entry.device).filter(name=name).first()
-    item = owned or InventoryItem.objects.filter(device=entry.device, name=name).first()
+    item = find_inventory_item(entry.device, name)
     if item is None:
-        item = InventoryItem.objects.create(
-            device=entry.device,
-            name=name,
-            parent=parent,
-            serial=serial,
-            part_id=part_id,
-            description=description,
-            discovered=True,
-        )
-        item.tags.add(get_discovery_tag())
+        item = create_inventory_item(entry.device, name, parent, serial, part_id, description)
     elif entry.action == EntryActionChoices.ACTION_CHANGED:
-        if owned is None and (item.serial, item.part_id, item.description) != (serial, part_id, description):
+        differs = (item.serial, item.part_id, item.description) != (serial, part_id, description)
+        if differs and not owned_inventory_items(entry.device).filter(pk=item.pk).exists():
             raise ValueError(f"InventoryItem {name} is not managed by this plugin; not changing it")
         item.serial = serial
         item.part_id = part_id
