@@ -31,12 +31,16 @@ from netbox_facts.helpers.interface_ips import assign_interface_ip, device_ip_re
 from netbox_facts.helpers.netbox import (
     claim_device_interface,
     connected_prefix_length,
+    create_inventory_item,
     create_module,
+    find_inventory_item,
     get_discovery_tag,
     get_or_create_host_ip,
     get_or_create_interface,
     get_or_create_ip,
     get_or_create_mac,
+    has_unowned_descendants,
+    owned_inventory_items,
     resolve_device_by_name,
     resolve_vrf,
     resolve_vrf_or_fail,
@@ -622,27 +626,15 @@ def _apply_inventory_item(entry):
     description = dv.get("description", "")
 
     # Resolve parent InventoryItem if this is a sub-module
-    parent = None
-    if parent_name:
-        parent = InventoryItem.objects.filter(
-            device=entry.device,
-            name=parent_name,
-        ).first()
+    parent = find_inventory_item(entry.device, parent_name) if parent_name else None
 
-    item, created = InventoryItem.objects.get_or_create(
-        device=entry.device,
-        name=name,
-        defaults={
-            "parent": parent,
-            "serial": serial,
-            "part_id": part_id,
-            "description": description,
-            "discovered": True,
-        },
-    )
-    if created:
-        item.tags.add(get_discovery_tag())
+    item = find_inventory_item(entry.device, name)
+    if item is None:
+        item = create_inventory_item(entry.device, name, parent, serial, part_id, description)
     elif entry.action == EntryActionChoices.ACTION_CHANGED:
+        differs = (item.serial, item.part_id, item.description) != (serial, part_id, description)
+        if differs and not owned_inventory_items(entry.device).filter(pk=item.pk).exists():
+            raise ValueError(f"InventoryItem {name} is not managed by this plugin; not changing it")
         item.serial = serial
         item.part_id = part_id
         item.description = description
@@ -652,17 +644,17 @@ def _apply_inventory_item(entry):
 
 
 def _apply_stale_inventory_item(entry):
-    """Delete a stale discovered InventoryItem."""
+    """Delete a stale InventoryItem the plugin owns."""
     cv = entry.current_values
     name = cv.get("name", "")
-    try:
-        item = InventoryItem.objects.get(
-            device=entry.device,
-            name=name,
-            discovered=True,
-        )
+    item = owned_inventory_items(entry.device).filter(name=name).first()
+    if item is not None:
+        if has_unowned_descendants(item):
+            raise ValueError(f"InventoryItem {name} has child items this plugin does not manage; not deleting it")
         item.delete()
-    except InventoryItem.DoesNotExist:
+    elif InventoryItem.objects.filter(device=entry.device, name=name).exists():
+        raise ValueError(f"InventoryItem {name} is not managed by this plugin; not deleting it")
+    else:
         logger.warning("InventoryItem %s not found for stale entry %s", name, entry.pk)
     set_entry_object(entry, entry.device)
 

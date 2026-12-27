@@ -2860,6 +2860,7 @@ class InventoryChassisTest(CollectorTestMixin, TestCase):
             description="MPC 4e 3D",
             discovered=True,
         )
+        item.tags.add(AUTO_D_TAG)
         collector = self._make_collector(plan)
         collector._current_device = device
         report = FactsReport.objects.create(collection_plan=plan)
@@ -2924,7 +2925,7 @@ class InventoryChassisTest(CollectorTestMixin, TestCase):
 
         plan = self._create_plan()
         device = self._create_device("chassis-dev5", serial="CHASSIS_SN")
-        InventoryItem.objects.create(
+        item = InventoryItem.objects.create(
             device=device,
             name="FPC 1",
             serial="GONE_SN",
@@ -2932,6 +2933,7 @@ class InventoryChassisTest(CollectorTestMixin, TestCase):
             description="Old card",
             discovered=True,
         )
+        item.tags.add(AUTO_D_TAG)
         collector = self._make_collector(plan)
         collector._current_device = device
         report = FactsReport.objects.create(collection_plan=plan)

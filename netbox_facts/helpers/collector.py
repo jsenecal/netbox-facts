@@ -69,6 +69,7 @@ from netbox_facts.helpers.netbox import (
     INTERFACE_ATTRIBUTES,
     claim_device_interface,
     connected_prefix_length,
+    create_inventory_item,
     create_module,
     duplicate_object_warning,
     find_host_ip,
@@ -79,6 +80,8 @@ from netbox_facts.helpers.netbox import (
     get_or_create_interface,
     get_or_create_ip,
     get_or_create_mac,
+    has_unowned_descendants,
+    owned_inventory_items,
     resolve_device_by_name,
     resolve_napalm_interfaces_ip_addresses,
     resolve_napalm_network_instances,
@@ -877,11 +880,19 @@ class NapalmCollector:
 
         manufacturer = device.device_type.manufacturer
 
-        # Pre-fetch existing discovered InventoryItems for this device
-        existing_items = {item.name: item for item in InventoryItem.objects.filter(device=device)}
+        # Pre-fetch the device's InventoryItems by name. Names are only unique
+        # per parent, so an item the plugin owns wins over a namesake.
+        owned_ids = set(owned_inventory_items(device).values_list("pk", flat=True))
+        existing_items = {
+            item.name: item
+            for item in sorted(InventoryItem.objects.filter(device=device), key=lambda i: i.pk in owned_ids)
+        }
         # Track newly created items so children can find their parent
         created_items = {}
         seen_names = set()
+        # Rows that get no InventoryItem, mapped to their own parent, so their
+        # children can hang under the nearest ancestor that does get one.
+        skipped_parents = {}
 
         # Track Modules by name for sub-module parent bay lookups
         modules_by_name = {}
@@ -898,20 +909,22 @@ class NapalmCollector:
             serial = mod.get("serial") or ""
             description = mod.get("description") or ""
 
-            # Skip BUILTIN modules and modules with no part_id
-            if part_id == "BUILTIN" or not part_id:
-                continue
-
-            # Skip Routing Engine modules — serial handled by get_facts
-            if name.startswith("Routing Engine"):
+            # Skip BUILTIN modules and modules with no part_id, plus Routing
+            # Engine modules, whose serial is handled by get_facts
+            if part_id == "BUILTIN" or not part_id or name.startswith("Routing Engine"):
+                skipped_parents[name] = parent_name
                 continue
 
             seen_names.add(name)
             existing = existing_items.get(name)
 
+            item_parent_name = parent_name
+            while item_parent_name in skipped_parents:
+                item_parent_name = skipped_parents[item_parent_name]
+
             detected = {
                 "name": name,
-                "parent_name": parent_name,
+                "parent_name": item_parent_name,
                 "serial": serial,
                 "part_id": part_id,
                 "description": description,
@@ -935,49 +948,45 @@ class NapalmCollector:
                     "description": existing.description,
                 }
 
-            object_repr = self._entry_label(EntryKindChoices.KIND_INVENTORY_ITEM, name)
-            entry = self._record_entry(
-                action=action,
-                collector_type=self._collector_type,
-                device=device,
-                detected_values=detected,
-                current_values=current,
-                object_instance=existing,
-                entry_kind=EntryKindChoices.KIND_INVENTORY_ITEM,
-                object_repr=object_repr,
-            )
+            if action == EntryActionChoices.ACTION_CHANGED and existing.pk not in owned_ids:
+                self._log_warning(f"InventoryItem {name} is not managed by this plugin; leaving it unchanged")
+            else:
+                object_repr = self._entry_label(EntryKindChoices.KIND_INVENTORY_ITEM, name)
+                entry = self._record_entry(
+                    action=action,
+                    collector_type=self._collector_type,
+                    device=device,
+                    detected_values=detected,
+                    current_values=current,
+                    object_instance=existing,
+                    entry_kind=EntryKindChoices.KIND_INVENTORY_ITEM,
+                    object_repr=object_repr,
+                )
 
-            if self._should_apply():
-                # Resolve parent from already-created or pre-existing items
-                parent_item = None
-                if parent_name:
-                    parent_item = created_items.get(parent_name) or existing_items.get(parent_name)
+                if self._should_apply():
+                    # Resolve parent from already-created or pre-existing items
+                    parent_item = None
+                    if item_parent_name:
+                        parent_item = created_items.get(item_parent_name) or existing_items.get(item_parent_name)
 
-                if action == EntryActionChoices.ACTION_NEW:
-                    item = InventoryItem.objects.create(
-                        device=device,
-                        name=name,
-                        parent=parent_item,
-                        serial=serial,
-                        part_id=part_id,
-                        description=description,
-                        discovered=True,
-                    )
-                    item.tags.add(get_discovery_tag())
-                    created_items[name] = item
-                    self._mark_entry_applied(
-                        entry, item, object_repr=self._entry_label(EntryKindChoices.KIND_INVENTORY_ITEM, item)
-                    )
-                elif action == EntryActionChoices.ACTION_CHANGED:
-                    existing.serial = serial
-                    existing.part_id = part_id
-                    existing.description = description
-                    existing.save(update_fields=["serial", "part_id", "description"])
-                    self._mark_entry_applied(
-                        entry, existing, object_repr=self._entry_label(EntryKindChoices.KIND_INVENTORY_ITEM, existing)
-                    )
-                else:
-                    self._mark_entry_applied(entry, existing)
+                    if action == EntryActionChoices.ACTION_NEW:
+                        item = create_inventory_item(device, name, parent_item, serial, part_id, description)
+                        created_items[name] = item
+                        self._mark_entry_applied(
+                            entry, item, object_repr=self._entry_label(EntryKindChoices.KIND_INVENTORY_ITEM, item)
+                        )
+                    elif action == EntryActionChoices.ACTION_CHANGED:
+                        existing.serial = serial
+                        existing.part_id = part_id
+                        existing.description = description
+                        existing.save(update_fields=["serial", "part_id", "description"])
+                        self._mark_entry_applied(
+                            entry,
+                            existing,
+                            object_repr=self._entry_label(EntryKindChoices.KIND_INVENTORY_ITEM, existing),
+                        )
+                    else:
+                        self._mark_entry_applied(entry, existing)
 
             # --- Module creation logic ---
             bay_resolved = self._collect_chassis_module(
@@ -996,10 +1005,14 @@ class NapalmCollector:
                 unresolved_bay_components.append(component_name)
 
         # Detect stale discovered items (hardware no longer present)
-        stale_items = InventoryItem.objects.filter(
-            device=device,
-            discovered=True,
-        ).exclude(name__in=seen_names)
+        stale_items = []
+        for item in owned_inventory_items(device).exclude(name__in=seen_names):
+            if has_unowned_descendants(item):
+                self._log_warning(
+                    f"Keeping stale InventoryItem {item.name}: it has child items this plugin does not manage"
+                )
+            else:
+                stale_items.append(item)
 
         for stale_item in self._past_grace(device, InventoryItem, stale_items):
             stale_entry = self._record_entry(
@@ -1090,14 +1103,13 @@ class NapalmCollector:
         if parent_name:
             parent_module = modules_by_name.get(parent_name)
             if parent_module is None:
-                # Try DB lookup for previously created modules
-                parent_bay = ModuleBay.objects.filter(
-                    device=device,
-                    name=parent_name.rsplit("/", 1)[-1] if "/" in parent_name else parent_name,
-                    module=None,
-                ).first()
-                if parent_bay:
+                # Try DB lookup for previously created modules, walking down
+                # from the chassis: a nested bay belongs to its parent's Module.
+                for segment in parent_name.split("/"):
+                    parent_bay = ModuleBay.objects.filter(device=device, name=segment, module=parent_module).first()
                     parent_module = getattr(parent_bay, "installed_module", None)
+                    if parent_module is None:
+                        break
 
         # Find ModuleBay
         bay = ModuleBay.objects.filter(

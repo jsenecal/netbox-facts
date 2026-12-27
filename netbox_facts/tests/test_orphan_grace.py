@@ -176,6 +176,7 @@ class InventoryGraceMixin(CollectorTestMixin):
             description=self.ITEM_DESCRIPTION,
             discovered=True,
         )
+        self.item.tags.add(AUTO_D_TAG)
 
     def _chassis_driver(self, modules):
         driver = MagicMock()
@@ -628,6 +629,7 @@ class StaleGraceApplyTest(ApplierTestMixin, TestCase):
             name="FPC 11",
             discovered=True,
         )
+        item.tags.add(AUTO_D_TAG)
         self._candidate_for(item)
 
         report = FactsReport.objects.create(collection_plan=self.plan)

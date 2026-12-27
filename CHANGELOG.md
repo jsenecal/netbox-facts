@@ -22,6 +22,14 @@ Releases prior to 1.0.x use the legacy `## VERSION (DATE)` heading style.
 
 ### Fixed
 
+- Chassis inventory sync no longer changes or deletes `InventoryItem`s the
+  plugin does not own (those without the Automatically Discovered tag),
+  including through the cascade from a stale parent item. (#68)
+- Inventory items under a skipped component, such as a BUILTIN PIC, are now
+  created under their nearest recorded ancestor instead of at the top level.
+  Items already at the top level are not moved. (#67)
+- A nested parent module that the current run does not track is now found in
+  NetBox, so its child Module is reconciled into the right bay. (#66)
 - Applying a pending `confirmed` Module entry raised `UnboundLocalError` in
   `helpers/applier.py` because `_apply_module` only set the module for `new`
   and `changed` actions, so every confirmed module the reviewer selected was

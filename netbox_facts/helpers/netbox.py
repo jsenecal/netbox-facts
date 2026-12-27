@@ -4,7 +4,7 @@ import ipaddress
 from collections.abc import Generator
 from typing import Any
 
-from dcim.models.device_components import Interface
+from dcim.models.device_components import Interface, InventoryItem
 from dcim.models.devices import Device
 from django.db import transaction
 from django.db.models import Q
@@ -463,6 +463,48 @@ def resolve_vrf_or_fail(name):
         return resolve_vrf(name)
     except VRF.DoesNotExist as exc:
         raise ValueError(f"VRF {name} not found; not applying into the global table") from exc
+
+
+def owned_inventory_items(device):
+    """InventoryItems the plugin created: flagged discovered and carrying its tag.
+
+    Other tools set the discovered flag too, so the flag alone does not make
+    an item the plugin's to change or delete.
+    """
+    return InventoryItem.objects.filter(device=device, discovered=True, tags__slug=AUTO_D_TAG_SLUG)
+
+
+def has_unowned_descendants(item):
+    """Deleting an InventoryItem cascades, so report children the plugin does not own."""
+    return item.get_descendants().exclude(pk__in=owned_inventory_items(item.device).values("pk")).exists()
+
+
+def find_inventory_item(device, name):
+    """Return the device's InventoryItem of that name, or None.
+
+    Names are only unique per parent, so an item the plugin owns wins over a
+    namesake.
+    """
+    return (
+        owned_inventory_items(device).filter(name=name).first()
+        or InventoryItem.objects.filter(device=device, name=name).first()
+    )
+
+
+@transaction.atomic
+def create_inventory_item(device, name, parent, serial, part_id, description):
+    """Create an InventoryItem the plugin owns, see owned_inventory_items()."""
+    item = InventoryItem.objects.create(
+        device=device,
+        name=name,
+        parent=parent,
+        serial=serial,
+        part_id=part_id,
+        description=description,
+        discovered=True,
+    )
+    item.tags.add(get_discovery_tag())
+    return item
 
 
 @transaction.atomic
